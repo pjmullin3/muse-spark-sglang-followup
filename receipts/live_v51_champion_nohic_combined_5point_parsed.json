@@ -1,0 +1,140 @@
+{
+  "points": [
+    {
+      "path": "/data/runs/v51_champion_nohic/c1/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": false,
+      "invalid_reasons": [
+        "unsafe_override"
+      ],
+      "requests_ok": 81,
+      "requests_err": 0,
+      "requests_warmup_dropped": 6,
+      "error_rate": 0.0,
+      "duration_s": 601.2,
+      "tok_s_per_gpu": 3769.4,
+      "itl_p90_ms": 3.31,
+      "interactivity_p90": 301.82,
+      "ttft_p90_s": 0.406,
+      "mean_isl": 223058.8,
+      "mean_osl": 742.7,
+      "users": 1
+    },
+    {
+      "path": "/data/runs/v51_champion_nohic/c8/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 420,
+      "requests_err": 0,
+      "requests_warmup_dropped": 87,
+      "error_rate": 0.0,
+      "duration_s": 901.5,
+      "tok_s_per_gpu": 6223.3,
+      "itl_p90_ms": 4.44,
+      "interactivity_p90": 225.26,
+      "ttft_p90_s": 0.404,
+      "mean_isl": 105970.1,
+      "mean_osl": 896.3,
+      "users": 8
+    },
+    {
+      "path": "/data/runs/v51_champion_hic216/c16/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 581,
+      "requests_err": 0,
+      "requests_warmup_dropped": 177,
+      "error_rate": 0.0,
+      "duration_s": 899.8,
+      "tok_s_per_gpu": 10214.5,
+      "itl_p90_ms": 7.83,
+      "interactivity_p90": 127.71,
+      "ttft_p90_s": 0.783,
+      "mean_isl": 125499.7,
+      "mean_osl": 1049.2,
+      "users": 16
+    },
+    {
+      "path": "/data/runs/v51_champion_hic216/c32/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 1475,
+      "requests_err": 0,
+      "requests_warmup_dropped": 354,
+      "error_rate": 0.0,
+      "duration_s": 920.9,
+      "tok_s_per_gpu": 24104.7,
+      "itl_p90_ms": 14.51,
+      "interactivity_p90": 68.9,
+      "ttft_p90_s": 1.05,
+      "mean_isl": 119475.2,
+      "mean_osl": 924.7,
+      "users": 32
+    },
+    {
+      "path": "/data/runs/v51_champion_hic216/c48/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 1658,
+      "requests_err": 1,
+      "requests_warmup_dropped": 531,
+      "error_rate": 0.0006027727546714888,
+      "duration_s": 919.9,
+      "tok_s_per_gpu": 27955.8,
+      "itl_p90_ms": 17.39,
+      "interactivity_p90": 57.51,
+      "ttft_p90_s": 4.762,
+      "mean_isl": 123200.1,
+      "mean_osl": 888.6,
+      "users": 48
+    }
+  ],
+  "agentx_score": {
+    "score": 4.076397242300128,
+    "mode": "all",
+    "violated": [],
+    "points": [
+      {
+        "users": 1,
+        "i_stock": 146.19883040935673,
+        "x_stock": 1978.0948106701053,
+        "x_read": 9076.980688664305,
+        "ratio": 4.58874905272582,
+        "how": "interp(u8-u16)"
+      },
+      {
+        "users": 8,
+        "i_stock": 59.19113366175877,
+        "x_stock": 4965.452583602022,
+        "x_read": 27301.91331480899,
+        "ratio": 5.498373583300584,
+        "how": "interp(u32-u48)"
+      },
+      {
+        "users": 16,
+        "i_stock": 41.28989498969068,
+        "x_stock": 6759.835811615545,
+        "x_read": 27955.8,
+        "ratio": 4.135573818518352,
+        "how": "clamp_lo(u48)"
+      },
+      {
+        "users": 32,
+        "i_stock": 30.276907235762707,
+        "x_stock": 7888.076863215774,
+        "x_read": 27955.8,
+        "ratio": 3.544057757647548,
+        "how": "clamp_lo(u48)"
+      },
+      {
+        "users": 48,
+        "i_stock": 30.111748044608998,
+        "x_stock": 9184.479511110034,
+        "x_read": 27955.8,
+        "ratio": 3.0438088479791565,
+        "how": "clamp_lo(u48)"
+      }
+    ],
+    "s_all": 4.076397242300128,
+    "s_excl": 4.076397242300128
+  }
+}

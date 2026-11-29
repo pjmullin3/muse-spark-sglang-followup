@@ -1,0 +1,21 @@
+{
+  "points": [
+    {
+      "path": "/data/runs/v51_champion_nohic/c8/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 420,
+      "requests_err": 0,
+      "requests_warmup_dropped": 87,
+      "error_rate": 0.0,
+      "duration_s": 901.5,
+      "tok_s_per_gpu": 6223.3,
+      "itl_p90_ms": 4.44,
+      "interactivity_p90": 225.26,
+      "ttft_p90_s": 0.404,
+      "mean_isl": 105970.1,
+      "mean_osl": 896.3,
+      "users": 8
+    }
+  ]
+}

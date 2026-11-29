@@ -1,0 +1,95 @@
+{
+  "all_pass": true,
+  "calib_update_cg_latency": [
+    {
+      "B": 32,
+      "N_CAP": 128,
+      "cg_us": 5.158,
+      "nuc_len": 16
+    },
+    {
+      "B": 48,
+      "N_CAP": 128,
+      "cg_us": 5.13,
+      "nuc_len": 16
+    },
+    {
+      "B": 32,
+      "N_CAP": 128,
+      "cg_us": 6.627,
+      "nuc_len": 128
+    },
+    {
+      "B": 48,
+      "N_CAP": 128,
+      "cg_us": 6.656,
+      "nuc_len": 128
+    },
+    {
+      "B": 32,
+      "N_CAP": 512,
+      "cg_us": 5.038,
+      "nuc_len": 16
+    },
+    {
+      "B": 48,
+      "N_CAP": 512,
+      "cg_us": 5.192,
+      "nuc_len": 16
+    }
+  ],
+  "greedy_zero_impact": {
+    "pass": true
+  },
+  "neutral_parity": {
+    "pass": true,
+    "q_max_abs_diff": 0.0,
+    "tokens_exact": true
+  },
+  "phase": "phase11b_stochastic_dflash_boost_v2",
+  "pytorch_ref_parity": {
+    "all_sampled_q_gt_0": true,
+    "pass": true,
+    "q_max_abs_diff": 2.086162567138672e-07,
+    "tokens_matched": "112/112"
+  },
+  "selector_walk_cg_latency": [
+    {
+      "B": 32,
+      "base_us": 6.57,
+      "opt_us": 13.32,
+      "speedup": 0.4932
+    },
+    {
+      "B": 48,
+      "base_us": 6.486,
+      "opt_us": 13.411,
+      "speedup": 0.4836
+    }
+  ],
+  "stack_apply_on_v2_fixed": "CLEAN",
+  "timestamp_utc": "2026-11-29T10:44:26Z",
+  "verify_accept_v2_e2e_calib": {
+    "overconfident_moved_down": true,
+    "overconfident_scales": [
+      0.95874,
+      0.95874,
+      0.95874,
+      0.95874,
+      0.95874,
+      0.95874,
+      0.95874
+    ],
+    "pass": true,
+    "underconfident_moved_up": true,
+    "underconfident_scales": [
+      1.0093,
+      1.0093,
+      1.0093,
+      1.0093,
+      1.0093,
+      1.0093,
+      1.0093
+    ]
+  }
+}

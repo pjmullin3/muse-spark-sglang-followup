@@ -1,0 +1,275 @@
+{
+  "all_parity_ok": true,
+  "bench_rows": [
+    {
+      "case": "full8L_64K_pg64_frag",
+      "d2h_gbps": {
+        "staged_64m_pf": 52.92,
+        "tma_bq16_lf": 50.99,
+        "tma_bq4_lf": 16.39,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 32.91,
+        "tma_bq8_pf": 32.95
+      },
+      "frag": true,
+      "h2d_gbps": {
+        "staged_64m_pf": 48.73,
+        "tma_bq16_lf": 51.19,
+        "tma_bq16_pf": 51.05,
+        "tma_bq4_lf": 51.18,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 51.2,
+        "tma_bq8_pf": 32.96
+      },
+      "layers": 8,
+      "page_size": 64,
+      "thp_lf": "67584 kB",
+      "thp_pf": "67584 kB",
+      "tokens": 65536,
+      "total_mb": 134.22
+    },
+    {
+      "case": "full8L_128K_pg64_frag",
+      "d2h_gbps": {
+        "staged_64m_pf": 53.06,
+        "tma_bq16_lf": 51.37,
+        "tma_bq4_lf": 16.17,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 32.67,
+        "tma_bq8_pf": 32.98
+      },
+      "frag": true,
+      "h2d_gbps": {
+        "staged_64m_pf": 48.87,
+        "tma_bq16_lf": 51.25,
+        "tma_bq16_pf": 51.02,
+        "tma_bq4_lf": 51.25,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 51.26,
+        "tma_bq8_pf": 32.99
+      },
+      "layers": 8,
+      "page_size": 64,
+      "thp_lf": "133120 kB",
+      "thp_pf": "133120 kB",
+      "tokens": 131072,
+      "total_mb": 268.44
+    },
+    {
+      "case": "swa54L_16K_pg64_frag",
+      "d2h_gbps": {
+        "staged_64m_pf": 52.9,
+        "tma_bq16_lf": 48.24,
+        "tma_bq4_lf": 16.31,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 32.67,
+        "tma_bq8_pf": 32.98
+      },
+      "frag": true,
+      "h2d_gbps": {
+        "staged_64m_pf": 48.9,
+        "tma_bq16_lf": 51.23,
+        "tma_bq16_pf": 51.18,
+        "tma_bq4_lf": 51.23,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 51.25,
+        "tma_bq8_pf": 32.97
+      },
+      "layers": 54,
+      "page_size": 64,
+      "thp_lf": "112640 kB",
+      "thp_pf": "112640 kB",
+      "tokens": 16384,
+      "total_mb": 226.49
+    },
+    {
+      "case": "swa54L_32K_pg64_frag",
+      "d2h_gbps": {
+        "staged_64m_pf": 53.0,
+        "tma_bq16_lf": 51.44,
+        "tma_bq4_lf": 16.02,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 32.68,
+        "tma_bq8_pf": 33.0
+      },
+      "frag": true,
+      "h2d_gbps": {
+        "staged_64m_pf": 48.88,
+        "tma_bq16_lf": 51.29,
+        "tma_bq16_pf": 51.22,
+        "tma_bq4_lf": 51.29,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 51.28,
+        "tma_bq8_pf": 33.0
+      },
+      "layers": 54,
+      "page_size": 64,
+      "thp_lf": "223232 kB",
+      "thp_pf": "223232 kB",
+      "tokens": 32768,
+      "total_mb": 452.98
+    },
+    {
+      "case": "full8L_64K_pg1_contig",
+      "d2h_gbps": {
+        "staged_64m_pf": 52.67,
+        "tma_bq16_lf": 52.52,
+        "tma_bq4_lf": 52.51,
+        "tma_bq4_pf": 52.48,
+        "tma_bq8_lf": 52.53,
+        "tma_bq8_pf": 52.51
+      },
+      "frag": false,
+      "h2d_gbps": {
+        "staged_64m_pf": 48.95,
+        "tma_bq16_lf": 51.2,
+        "tma_bq16_pf": 51.16,
+        "tma_bq4_lf": 51.19,
+        "tma_bq4_pf": 16.39,
+        "tma_bq8_lf": 51.19,
+        "tma_bq8_pf": 32.67
+      },
+      "layers": 8,
+      "page_size": 1,
+      "thp_lf": "67584 kB",
+      "thp_pf": "67584 kB",
+      "tokens": 65536,
+      "total_mb": 134.22
+    },
+    {
+      "case": "swa54L_16K_pg1_contig",
+      "d2h_gbps": {
+        "staged_64m_pf": 52.89,
+        "tma_bq16_lf": 52.58,
+        "tma_bq4_lf": 52.47,
+        "tma_bq4_pf": 52.36,
+        "tma_bq8_lf": 52.49,
+        "tma_bq8_pf": 52.52
+      },
+      "frag": false,
+      "h2d_gbps": {
+        "staged_64m_pf": 49.51,
+        "tma_bq16_lf": 51.25,
+        "tma_bq16_pf": 51.09,
+        "tma_bq4_lf": 51.25,
+        "tma_bq4_pf": 16.38,
+        "tma_bq8_lf": 51.25,
+        "tma_bq8_pf": 32.7
+      },
+      "layers": 54,
+      "page_size": 1,
+      "thp_lf": "112640 kB",
+      "thp_pf": "112640 kB",
+      "tokens": 16384,
+      "total_mb": 226.49
+    },
+    {
+      "case": "swa54L_16K_pg1_frag",
+      "d2h_gbps": {
+        "staged_64m_pf": 52.88,
+        "tma_bq16_lf": 48.5,
+        "tma_bq4_lf": 16.18,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 32.48,
+        "tma_bq8_pf": 32.98
+      },
+      "frag": true,
+      "h2d_gbps": {
+        "staged_64m_pf": 49.52,
+        "tma_bq16_lf": 51.24,
+        "tma_bq16_pf": 51.02,
+        "tma_bq4_lf": 51.24,
+        "tma_bq4_pf": 16.5,
+        "tma_bq8_lf": 51.25,
+        "tma_bq8_pf": 32.98
+      },
+      "layers": 54,
+      "page_size": 1,
+      "thp_lf": "112640 kB",
+      "thp_pf": "112640 kB",
+      "tokens": 16384,
+      "total_mb": 226.49
+    }
+  ],
+  "gate_checks": {
+    "rows_per_chunk_elem128": 128,
+    "use_tma_page_1": false,
+    "use_tma_page_128": true,
+    "use_tma_page_64": false,
+    "use_tma_page_None": true
+  },
+  "gpu": "NVIDIA H200",
+  "parity_rows": [
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg1_contig_pf_8L_4K",
+      "frag": false,
+      "layout": "page_first",
+      "page_size": 1,
+      "thp": "6144 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg1_frag_pf_8L_4K",
+      "frag": true,
+      "layout": "page_first",
+      "page_size": 1,
+      "thp": "6144 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg1_contig_lf_8L_4K",
+      "frag": false,
+      "layout": "layer_first",
+      "page_size": 1,
+      "thp": "6144 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg1_frag_lf_8L_4K",
+      "frag": true,
+      "layout": "layer_first",
+      "page_size": 1,
+      "thp": "6144 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg64_contig_pf_8L_4K",
+      "frag": false,
+      "layout": "page_first",
+      "page_size": 64,
+      "thp": "6144 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg64_frag_pf_8L_4K",
+      "frag": true,
+      "layout": "page_first",
+      "page_size": 64,
+      "thp": "6144 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg64_frag_lf_54L_4K",
+      "frag": true,
+      "layout": "layer_first",
+      "page_size": 64,
+      "thp": "30720 kB"
+    },
+    {
+      "byte_exact_d2h_h2d": true,
+      "case": "pg64_frag_pf_54L_4K",
+      "frag": true,
+      "layout": "page_first",
+      "page_size": 64,
+      "thp": "30720 kB"
+    }
+  ],
+  "phase": "phase11a_hicache_tma_ab",
+  "timestamp_utc": "2026-11-29T10:31:59Z",
+  "tma_compile": {
+    "bq16_s": 6.595,
+    "bq4_s": 0.0,
+    "bq8_s": 6.624
+  }
+}

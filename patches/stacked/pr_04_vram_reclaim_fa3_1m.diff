@@ -1,0 +1,1653 @@
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py
+index d7b773138a..3f13f5eb17 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_combine.py
+@@ -431,6 +431,7 @@ class FlashAttentionForwardCombine:
+             # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
+             if const_expr(self.use_pdl):
+                 cute.arch.griddepcontrol_wait()
++                cute.arch.griddepcontrol_launch_dependents()
+ 
+             # ===============================
+             # Step 1: Load LSE_partial from gmem to shared memory
+diff --git a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py
+index f8ce62d53c..d360415e99 100644
+--- a/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py
++++ b/python/sglang/kernels/ops/attention/flash_attn/cute/flash_fwd_sm90.py
+@@ -579,6 +579,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
+             block=[self.num_threads, 1, 1],
+             stream=stream,
+             min_blocks_per_mp=1,
++            use_pdl=True,
+         )
+ 
+     @cute.kernel
+@@ -801,6 +802,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
+ 
+         # Cluster wait before starting
+         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
++        cute.arch.griddepcontrol_wait()
+ 
+         if warp_idx < 4:  # Producer
+             cute.arch.setmaxregister_decrease(self.num_producer_regs)
+diff --git a/python/sglang/kernels/ops/attention/metadata.py b/python/sglang/kernels/ops/attention/metadata.py
+index ba4866571c..61d6395867 100644
+--- a/python/sglang/kernels/ops/attention/metadata.py
++++ b/python/sglang/kernels/ops/attention/metadata.py
+@@ -93,16 +93,20 @@ def _prepare_swa_spec_page_table_kernel(
+         return
+ 
+     mask = offs_n < total_len
+-    dst = dst_ptr + pid_m * dst_stride_m + offs_n * dst_stride_n
++    pid_m64 = pid_m.to(tl.int64)
++    idx_a64 = idx_a.to(tl.int64)
++    idx_b64 = idx_b.to(tl.int64)
++    offs_n64 = offs_n.to(tl.int64)
++    dst = dst_ptr + pid_m64 * dst_stride_m + offs_n64 * dst_stride_n
+ 
+     if (pid_n + 1) * BLOCK_N < seq_len_a:
+-        a_ptr = src_a_ptr + idx_a * a_stride_m + offs_n * a_stride_n
++        a_ptr = src_a_ptr + idx_a64 * a_stride_m + offs_n64 * a_stride_n
+         a_mask = mask & (offs_n < LEN_A)
+         val = tl.load(a_ptr, mask=a_mask, other=0)
+         tl.store(dst, val, mask=mask)
+     elif pid_n * BLOCK_N >= seq_len_a:
+         offs_b = offs_n - seq_len_a
+-        b_ptr = src_b_ptr + idx_b * b_stride_m + offs_b * b_stride_n
++        b_ptr = src_b_ptr + idx_b64 * b_stride_m + offs_b.to(tl.int64) * b_stride_n
+         b_mask = mask & (offs_b < LEN_B)
+         val = tl.load(b_ptr, mask=b_mask, other=0)
+         tl.store(dst, val, mask=mask)
+@@ -110,12 +114,12 @@ def _prepare_swa_spec_page_table_kernel(
+         # mixed part
+         a_offs = offs_n
+         a_mask = (a_offs < seq_len_a) & (a_offs < LEN_A)
+-        a_ptr = src_a_ptr + idx_a * a_stride_m + a_offs * a_stride_n
++        a_ptr = src_a_ptr + idx_a64 * a_stride_m + a_offs.to(tl.int64) * a_stride_n
+         a_val = tl.load(a_ptr, mask=a_mask, other=0)
+ 
+         b_offs = offs_n - seq_len_a
+         b_mask = (b_offs >= 0) & (b_offs < seq_len_b) & (b_offs < LEN_B)
+-        b_ptr = src_b_ptr + idx_b * b_stride_m + b_offs * b_stride_n
++        b_ptr = src_b_ptr + idx_b64 * b_stride_m + b_offs.to(tl.int64) * b_stride_n
+         b_val = tl.load(b_ptr, mask=b_mask, other=0)
+ 
+         result = tl.where(offs_n < seq_len_a, a_val, b_val)
+@@ -223,6 +227,8 @@ def _fused_decode_metadata_kernel(
+     BLOCK_COLS: tl.constexpr,
+     SKIP_PAGE_TABLE: tl.constexpr,
+     ZERO_TAIL: tl.constexpr,
++    SWA_WINDOW:tl.constexpr=0,
++    SWA_ONLY:tl.constexpr=False,
+ ):
+     pid_b = tl.program_id(0)
+     pid_c = tl.program_id(1)
+@@ -250,14 +256,22 @@ def _fused_decode_metadata_kernel(
+     col_start = pid_c * BLOCK_COLS
+     if not ZERO_TAIL and col_start >= num_live_pages:
+         return
++    skip_swa = (
++        not ZERO_TAIL
++        and SWA_WINDOW > 0
++        and col_start + BLOCK_COLS <= tl.maximum(seq_len - SWA_WINDOW, 0) // PAGE_SIZE
++    )
++    if SWA_ONLY and skip_swa: return
+ 
+-    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0)
++    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0).to(tl.int64)
++    pid_b64 = pid_b.to(tl.int64)
+     cols = col_start + tl.arange(0, BLOCK_COLS)
++    cols64 = cols.to(tl.int64)
+     live_mask = cols < num_live_pages
+     token_ids = tl.load(
+         req_to_token
+         + row_idx * req_to_token_stride_0
+-        + cols * PAGE_SIZE * req_to_token_stride_1,
++        + cols64 * PAGE_SIZE * req_to_token_stride_1,
+         mask=live_mask,
+         other=0,
+         cache_modifier=".cg",
+@@ -267,12 +281,14 @@ def _fused_decode_metadata_kernel(
+         token_ids, live_mask, PAGE_SIZE, full_v2p, full_v2p_stride_0
+     )
+     tl.store(
+-        page_table + pid_b * page_table_stride_0 + cols * page_table_stride_1,
++        page_table + pid_b64 * page_table_stride_0 + cols64 * page_table_stride_1,
+         full_pages,
+         mask=store_mask,
+         cache_modifier=".cg",
+     )
+     if swa_page_table is not None:
++        if skip_swa:
++            return
+         swa_pages = _resolve_metadata_page_ids(
+             token_ids,
+             live_mask,
+@@ -284,8 +300,8 @@ def _fused_decode_metadata_kernel(
+         )
+         tl.store(
+             swa_page_table
+-            + pid_b * swa_page_table_stride_0
+-            + cols * swa_page_table_stride_1,
++            + pid_b64 * swa_page_table_stride_0
++            + cols64 * swa_page_table_stride_1,
+             swa_pages,
+             mask=store_mask,
+             cache_modifier=".cg",
+@@ -376,16 +392,16 @@ def _draft_extend_metadata_kernel(
+     if pid_c * BLOCK_COLS >= num_live_pages:
+         return
+ 
+-    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0)
++    row_idx = tl.load(req_pool_indices + pid_b * req_pool_indices_stride_0).to(tl.int64)
+     row_offset = row_idx * req_to_token_stride_0
+ 
+     col_offsets = pid_c * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+     mask = col_offsets < num_live_pages
+ 
+     if PAGE_SIZE_ONE:
+-        col_idx = col_offsets
++        col_idx = col_offsets.to(tl.int64)
+     else:
+-        col_idx = col_offsets << SHIFT
++        col_idx = col_offsets.to(tl.int64) << SHIFT
+ 
+     rt_offsets = row_offset + col_idx * req_to_token_stride_1
+     page_index = tl.load(
+@@ -397,7 +413,10 @@ def _draft_extend_metadata_kernel(
+     else:
+         page_table_val = page_index >> SHIFT
+ 
+-    pt_offsets = pid_b * page_table_stride_0 + col_offsets * page_table_stride_1
++    pt_offsets = (
++        pid_b.to(tl.int64) * page_table_stride_0
++        + col_offsets.to(tl.int64) * page_table_stride_1
++    )
+     tl.store(page_table + pt_offsets, page_table_val, mask=mask, cache_modifier=".cg")
+ 
+     if HAS_SWA:
+@@ -518,6 +537,8 @@ def normal_decode_set_metadata(
+     full_v2p: Optional[torch.Tensor] = None,
+     swa_v2p: Optional[torch.Tensor] = None,
+     zero_tail: bool = False,
++    swa_window:int=0,
++    swa_only:bool=False,
+ ):
+     """Fill sequence lengths, their prefix sum and page tables in one launch.
+ 
+@@ -549,6 +570,14 @@ def normal_decode_set_metadata(
+         or (page_size == 1 and swa_page_table is None and full_v2p is None)
+         else 128
+     )
++    fast_p1 = (
++        not skip_page_table
++        and not zero_tail
++        and page_size == 1
++        and full_v2p is None
++        and swa_v2p is None
++    )
++    if fast_p1: block_cols=1024
+     grid = (
+         (1, 1)
+         if skip_page_table or max_seq_pages == 0
+@@ -587,8 +616,10 @@ def normal_decode_set_metadata(
+         BLOCK_COLS=block_cols,
+         SKIP_PAGE_TABLE=skip_page_table,
+         ZERO_TAIL=zero_tail,
+-        num_warps=block_cols // 32,
+-        num_stages=3,
++        SWA_WINDOW=swa_window,
++        SWA_ONLY=swa_only,
++        num_warps=8 if fast_p1 else block_cols//32,
++        num_stages=2 if fast_p1 else 3,
+     )
+ 
+ 
+diff --git a/python/sglang/kernels/ops/attention/table_qk_norm_rope.py b/python/sglang/kernels/ops/attention/table_qk_norm_rope.py
+index 6e59f53afb..1292296556 100644
+--- a/python/sglang/kernels/ops/attention/table_qk_norm_rope.py
++++ b/python/sglang/kernels/ops/attention/table_qk_norm_rope.py
+@@ -31,6 +31,8 @@ def _table_qk_norm_rope_kernel(
+     w_ptr = tl.where(is_q, q_weight_ptr.to(tl.int64), k_weight_ptr.to(tl.int64)).to(
+         tl.pointer_type(tl.bfloat16)
+     )
++    tl.extra.cuda.gdc_wait()
++    tl.extra.cuda.gdc_launch_dependents()
+ 
+     row = qkv_ptr + t * row_stride + col0
+     x = tl.load(row + d_ar).to(tl.float32)
+@@ -80,4 +82,5 @@ def table_qk_norm_rope_(
+         NHQ=num_q_heads,
+         D=head_dim,
+         EPS=eps,
++        launch_pdl=True,
+     )
+diff --git a/python/sglang/srt/arg_groups/cuda_graph_hook.py b/python/sglang/srt/arg_groups/cuda_graph_hook.py
+index 31960e0635..569d136100 100644
+--- a/python/sglang/srt/arg_groups/cuda_graph_hook.py
++++ b/python/sglang/srt/arg_groups/cuda_graph_hook.py
+@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import (
+     resolving_view,
+ )
+ from sglang.srt.connector import ConnectorType
++from sglang.srt.environ import envs
+ from sglang.srt.model_executor.cuda_graph_config import (
+     ALLOWED_BACKENDS_PER_PHASE,
+     Backend,
+@@ -483,14 +484,27 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
+     based on max_bs. For prefill, bs carries the
+     captured token count (one shape knob per phase).
+     """
+-    capture_sizes = (
+-        list(range(4, 33, 4))
+-        + list(range(48, 257, 16))
+-        + list(range(288, 513, 32))
+-        + list(range(576, 1024 + 1, 64))
+-        + list(range(1280, 4096 + 1, 256))
+-        + list(range(4608, max_bs + 1, 512))
+-    )
++    if envs.SGLANG_ENABLE_FINE_CUDA_GRAPH_BUCKETS.get():
++        # From 512 tokens up, padding a batch to its graph size adds at most 6.25%.
++        capture_sizes = (
++            list(range(4, 33, 4))
++            + list(range(48, 257, 16))
++            + list(range(288, 513, 32))
++            + list(range(544, 1024 + 1, 32))
++            + list(range(1088, 2048 + 1, 64))
++            + list(range(2176, 4096 + 1, 128))
++            + list(range(4352, 8192 + 1, 256))
++            + list(range(8704, max_bs + 1, 512))
++        )
++    else:
++        capture_sizes = (
++            list(range(4, 33, 4))
++            + list(range(48, 257, 16))
++            + list(range(288, 513, 32))
++            + list(range(576, 1024 + 1, 64))
++            + list(range(1280, 4096 + 1, 256))
++            + list(range(4608, max_bs + 1, 512))
++        )
+ 
+     capture_sizes = [s for s in capture_sizes if s <= max_bs]
+ 
+@@ -514,12 +528,21 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
+             + list(range(272, 512, 16))
+             + list(range(512, max_bs + 1, 32))
+         )
++    elif envs.SGLANG_ENABLE_FINE_CUDA_GRAPH_BUCKETS.get():
++        # Dense speculative decode buckets (1..32 step 1, 34..48 step 2, 52..64 step 4).
++        capture_bs = (
++            list(range(1, 33, 1))
++            + list(range(34, 49, 2))
++            + list(range(52, 65, 4))
++            + list(range(72, 257, 8))
++            + list(range(272, max_bs + 1, 16))
++        )
+     else:
+         # Spec decoding case: less padding for smaller batch sizes
+         capture_bs = (
+             list(range(1, 9, 1))
+             + list(range(10, 33, 2))
+-            + list(range(40, 65, 4))
++            + list(range(36, 65, 4))
+             + list(range(72, 257, 8))
+             + list(range(272, max_bs + 1, 16))
+         )
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index d76308f6b4..21500b2f9e 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -1210,12 +1210,20 @@ class ModelConfig:
+             self.hf_config.architectures[0] = "HYV4ForCausalLMNextN"
+             self.hf_config.num_nextn_predict_layers = 1
+ 
++    def _shares_target_swa_space(self) -> bool:
++      if not (self.is_draft_model and str(self.speculative_algorithm).upper() == "DFLASH"
++          and set(getattr(self.hf_text_config, "layer_types", None) or ()) == {"sliding_attention"}):
++        return False
++      from sglang.srt.runtime_context import get_model
++      m = get_model()
++      ta = get_config(m.model_path, trust_remote_code=m.trust_remote_code, revision=m.revision)
++      return is_hybrid_swa_model(ta.architectures, get_hf_text_config(ta))
+     def _derive_hybrid_model(self):
+         # Use self.context_len after it has been initialized to prevent using context_len which may be None.
+         self.is_hybrid_swa = (
+             is_hybrid_swa_model(self.hf_config.architectures, self.hf_text_config)
+-            and not self.disable_hybrid_swa_memory
+-        )
++            or self._shares_target_swa_space()
++        ) and not self.disable_hybrid_swa_memory
+         # Whole-model split, read-only; per-runner slices live on ModelLayerInfo.
+         self.swa_attention_layer_ids: Optional[List[int]] = None
+         self.full_attention_layer_ids: Optional[List[int]] = None
+@@ -2820,6 +2828,13 @@ def get_hybrid_layer_ids(
+         full_attention_layer_ids = [
+             i for i in range(num_hidden_layers) if hybrid_layer_pattern[i] == 0
+         ]
++    elif getattr(hf_text_config, "layer_types", None) is not None:
++        swa_attention_layer_ids = [
++            i for i, x in enumerate(hf_text_config.layer_types) if x == "sliding_attention"
++        ]
++        full_attention_layer_ids = [
++            i for i, x in enumerate(hf_text_config.layer_types) if x == "full_attention"
++        ]
+     else:
+         swa_attention_layer_ids = None
+         full_attention_layer_ids = None
+diff --git a/python/sglang/srt/layers/attention/flashattention_backend.py b/python/sglang/srt/layers/attention/flashattention_backend.py
+index 0b4ecf1884..c0a38e8010 100644
+--- a/python/sglang/srt/layers/attention/flashattention_backend.py
++++ b/python/sglang/srt/layers/attention/flashattention_backend.py
+@@ -1,9 +1,12 @@
+ from __future__ import annotations
+ 
++import math
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Optional
+ 
+ import torch
++import triton
++import triton.language as tl
+ 
+ from sglang.kernels.ops.attention.metadata import (
+     draft_extend_set_metadata,
+@@ -20,6 +23,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
+ )
+ from sglang.kernels.ops.attention.utils import assert_buffer_fits
+ from sglang.srt.configs.model_config import AttentionArch
++from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+ from sglang.srt.layers.attention.kv_shard_hooks import (
+     get_kv_shard_pool,
+@@ -66,6 +70,92 @@ from sglang.kernels.ops.attention.flash_attention import (
+     flash_attn_with_kvcache,
+ )
+ 
++_DENSE_KV_MAX_BYTES = 32 << 20
++
++
++def plan_num_splits(
++    q_lens,
++    k_lens,
++    qhead_per_kvhead: int,
++    num_kv_heads: int,
++    num_sms: int,
++    sm_margin: int,
++    head_dim: int,
++) -> Optional[tuple[int, int]]:
++    """Analytical FA3 Split-KV planner targeting full SM saturation on Hopper."""
++    active = [(q, k) for q, k in zip(q_lens, k_lens) if q > 0]
++    if not active:
++        return None
++    tiles = [
++        (
++            num_kv_heads * math.ceil(q * qhead_per_kvhead / 192),
++            math.ceil(k / 160),
++            max(1, math.ceil((k - q / 2) / 160)),
++        )
++        for q, k in active
++    ]
++    work = 1.1 * sum(m * n for m, n, _ in tiles)
++
++    def cost(splits: int, grid: int) -> float:
++        per_sm = max(1, math.ceil(work / grid))
++        units = 0
++        total = 0.0
++        for m, n, n_mean in tiles:
++            inner = 1 if splits <= 1 else max(1, min(splits, math.ceil(n / per_sm)))
++            s = max(1, min(inner, n_mean))
++            units += m * s
++            total += m * (n_mean + 3.0 * s)
++        return (
++            math.ceil(units / num_sms) * total / units
++            + 0.55 * max(0, grid - units) / num_sms
++        )
++
++    own = num_sms - sm_margin
++    if own <= 0:
++        return None
++    splits = 1
++    max_q = max(q for q, _ in active)
++    max_k = max(k for _, k in active)
++    sum_q = sum(q for q, _ in active)
++    mb = num_kv_heads * math.ceil(max_q * qhead_per_kvhead / 192)
++    nb = math.ceil(max_k / 160)
++    if mb < 0.8 * own and nb > 4:
++        eff = [
++            mb * s / own / math.ceil(mb * s / own)
++            for s in range(1, min(128, own, nb) + 1)
++        ]
++        max_eff = max(eff)
++        splits = next(s for s, e in enumerate(eff, 1) if e >= 0.85 * max_eff)
++    best = None
++    best_time = 0.93 * cost(splits, own)
++    best_grid = 0
++    max_n = max(n for _, n, _ in tiles)
++    for cap in (2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16):
++        if cap * sum_q * qhead_per_kvhead * num_kv_heads * head_dim * 4 > (64 << 20):
++            break
++        grid = max(num_sms, math.ceil(work / max(1, math.ceil(max_n / cap))))
++        t = cost(cap, grid)
++        if t < best_time:
++            best, best_time, best_grid = cap, t, grid
++    return (best, num_sms - best_grid) if best else None
++
++
++@triton.jit(do_not_specialize=["n"])
++def _gather_kv_rows(
++    k, v, slots, k_out, v_out, n, k_stride, v_stride, ROW: tl.constexpr
++):
++    # Pack paged K/V rows contiguously for FA3 TMA fast path (8 KB per program).
++    BLOCK: tl.constexpr = 8192 // ROW
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)[:, None]
++    b = tl.arange(0, ROW)[None, :]
++    mask = i < n
++    slot = tl.load(slots + i, mask=mask, other=0).to(tl.int64)
++    key = tl.load(k + slot * k_stride + b, mask=mask)
++    value = tl.load(v + slot * v_stride + b, mask=mask)
++    dst = i.to(tl.int64) * ROW + b
++    tl.store(k_out + dst, key, mask=mask)
++    tl.store(v_out + dst, value, mask=mask)
++
+ 
+ def _should_disable_scheduler_metadata_precompute() -> bool:
+     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
+@@ -108,10 +198,19 @@ class FlashAttentionMetadata:
+     swa_out_cache_loc: torch.Tensor = None
+     # Precomputed FA3 scheduler metadata (avoids per-layer prepare_varlen_num_blocks)
+     scheduler_metadata: torch.Tensor = None
++    # Shared FA3 scheduler_metadata across SWA target-verify layers.
++    swa_scheduler_metadata: Optional[torch.Tensor] = None
++    swa_plan_layer: int = 1 << 30
++    swa_plan_window: Optional[tuple] = None
+     # Per-forward-pass cache for the FA4 sheared-bias block schedule.
+     # Created lazily by the first rel_bias layer; lives as long as this metadata
+     # object, which for CUDA-graph captures keeps the buffers owned by the graph.
+     rel_bias_prep_cache: Optional[dict] = None
++    # Analytical FA3 extend split plan (num_splits, sm_margin) or False once probed.
++    extend_split_plan: Optional[tuple | bool] = None
++    # Eager extend: host sum of seq lens and their paged pool slots in key order.
++    num_kv_tokens: int = 0
++    dense_kv_slots: Optional[torch.Tensor] = None
+ 
+     # Encoder metadata
+     # Cumulative sequence lengths for encoder key
+@@ -178,7 +277,7 @@ class FlashAttentionBackend(AttentionBackend):
+         self.forward_metadata: FlashAttentionMetadata = None
+         # extra metadata for handling speculative decoding topk > 1, extended draft decode and verify
+         self.forward_metadata_spec_decode_expand: FlashAttentionMetadata = None
+-        self.max_context_len = model_runner.model_config.context_len
++        self.max_context_len = model_runner.req_to_token_pool.max_context_len
+         self.device = model_runner.device
+         self.decode_cuda_graph_metadata = {}
+         self.target_verify_metadata = {}
+@@ -351,6 +450,57 @@ class FlashAttentionBackend(AttentionBackend):
+             self._decode_uses_static_max_seqlen_k = (
+                 runtime_policy.decode_uses_static_max_seqlen_k
+             )
++        self._is_sm90 = device_capability[0] == 9
++        self._num_sms = (
++            torch.cuda.get_device_properties(model_runner.gpu_id).multi_processor_count
++            if torch.cuda.is_available()
++            else 0
++        )
++        self._split_kv_sm_margin = (
++            -self._num_sms
++            if (
++                self.fa_impl_ver == 3
++                and self.num_splits == 0
++                and self._is_sm90
++                and self._num_sms > 0
++                and self.kv_cache_dtype_str.startswith("fp8")
++                and self.head_dim == 64
++            )
++            else 0
++        )
++        # Reusable 32 MiB hard-capped scratch buffer for contiguous FA3 TMA extend.
++        self.dense_kv: Optional[torch.Tensor] = None
++        if (
++            envs.SGLANG_MUSE_FA3_SPLIT_PLAN.get()
++            and self.fa_impl_ver == 3
++            and self._is_sm90
++            and self.page_size == 1
++            and self.kv_cache_dtype == torch.float8_e4m3fn
++            and not (
++                self.kv_cache_is_mxfp8
++                or self.is_draft_runner
++                or self.kv_index_translator.is_translating
++                or self._kv_shard_pool is not None
++            )
++            and self.head_dim == 64
++        ):
++            row_bytes = (
++                self.num_kv_heads * self.head_dim * self.kv_cache_dtype.itemsize
++            )
++            max_dense_bytes = max(
++                0, int(envs.SGLANG_FA3_DENSE_KV_MAX_MB.get())
++            ) << 20
++            if row_bytes > 0 and max_dense_bytes > 0 and 8192 % row_bytes == 0:
++                max_dense_tokens = min(
++                    2 * self.max_context_len,
++                    max_dense_bytes // (2 * row_bytes),
++                )
++                if max_dense_tokens > 0:
++                    self.dense_kv = torch.empty(
++                        (2, max_dense_tokens, row_bytes),
++                        dtype=torch.uint8,
++                        device=self.device,
++                    )
+         # Set (never getattr'd) so forward_extend can identity-check "is this the
+         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
+         # block-schedule cache (see forward_extend rel_bias handling).
+@@ -379,6 +529,103 @@ class FlashAttentionBackend(AttentionBackend):
+         self._disable_scheduler_metadata_precompute = (
+             _should_disable_scheduler_metadata_precompute()
+         )
++        from sglang.srt.arg_groups.muse_spark_hook import _muse_spark_arch_of
++
++        self.extend_in_graph = self.use_captured_forward_metadata_for_breakable_cuda_graph = not (
++            self.fa_impl_ver != 3
++            or self.fa_skip_kv_cache
++            or self._kv_shard_pool is not None
++            or self.kv_index_translator.is_translating
++            or self._disable_scheduler_metadata_precompute
++            or _muse_spark_arch_of(model_runner.model_config.hf_config) is None
++        )
++        self._bcg_md = None
++        self._bcg_in_graph_sizes: set[int] = set()
++
++    def init_forward_metadata_for_breakable_cuda_graph_capture(self, forward_batch):
++        self.prepare_forward_metadata_for_breakable_cuda_graph_replay(None, forward_batch)
++        m = self.forward_metadata = self._bcg_md
++        m.max_seq_len_q = forward_batch.positions.numel()
++        return m
++
++    def prepare_forward_metadata_for_breakable_cuda_graph_replay(
++        self, capture_metadata, forward_batch, static_forward_batch=None, **_
++    ):
++        self.init_forward_metadata(forward_batch)
++        e, m = self.forward_metadata, self._bcg_md
++        if m is None:
++            z = lambda *s: e.page_table.new_zeros(s)
++            r_tot, w_tok = self.req_to_token.shape
++            r = max(1, r_tot - 1) if r_tot > 1 else r_tot
++            w_pages = (
++                self.max_num_pages
++                if self.max_num_pages > 0
++                else (w_tok + self.page_size - 1) // self.page_size
++            )
++            d_md = getattr(self, "decode_cuda_graph_metadata", None)
++            pt = d_md.get("page_table") if isinstance(d_md, dict) else None
++            pt_buf = (
++                pt[:r, :w_pages]
++                if pt is not None
++                and pt.shape[0] >= r
++                and pt.shape[1] >= w_pages
++                and pt.dtype == e.page_table.dtype
++                else z(r, w_pages)
++            )
++            m = self._bcg_md = FlashAttentionMetadata(
++                z(r),
++                max_seq_len_k=w_tok,
++                cu_seqlens_q=z(r + 1),
++                cu_seqlens_k=z(r + 1),
++                page_table=pt_buf,
++            )
++            if e.swa_page_table is not None:
++                spt = d_md.get("swa_page_table") if isinstance(d_md, dict) else None
++                spt_buf = (
++                    spt[:r, :w_pages]
++                    if spt is not None
++                    and spt.shape[0] >= r
++                    and spt.shape[1] >= w_pages
++                    and spt.dtype == e.swa_page_table.dtype
++                    else z(r, w_pages)
++                )
++                m.swa_page_table, m.swa_out_cache_loc = (
++                    spt_buf,
++                    torch.zeros_like(e.swa_out_cache_loc),
++                )
++        if (
++            e.swa_out_cache_loc is not None
++            and (
++                m.swa_out_cache_loc is None
++                or len(e.swa_out_cache_loc) > len(m.swa_out_cache_loc)
++            )
++        ):
++            m.swa_out_cache_loc = torch.zeros_like(e.swa_out_cache_loc)
++        for d, s, pad in (
++            (m.cache_seqlens_int32, e.cache_seqlens_int32, 0),
++            (m.cu_seqlens_q, e.cu_seqlens_q, e.cu_seqlens_q[-1]),
++            (m.cu_seqlens_k, e.cu_seqlens_k, e.cu_seqlens_k[-1]),
++            (m.swa_out_cache_loc, e.swa_out_cache_loc, 0),
++        ):
++            if d is not None and s is not None:
++                d[: len(s)], d[len(s) :] = s, pad
++        for d, s in (m.page_table, e.page_table), (m.swa_page_table, e.swa_page_table):
++            if d is not None and s is not None:
++                sb, sw = s.shape
++                d[:sb, :sw] = s
++        c = getattr(self.token_to_kv_pool, "layer_transfer_counter", None)
++        if c is not None and capture_metadata is not None:
++            # Breakable graphs whose attention runs via @eager_on_graph call
++            # pool.get_kv_buffer(layer_id) -> _wait_for_layer(layer_id) on every
++            # layer, overlapping H2D across all layers. Only graphs that captured
++            # attention or KV writes inside CUDA graph nodes need an upfront wait.
++            capture_size = (
++                static_forward_batch.positions.numel()
++                if static_forward_batch is not None
++                else None
++            )
++            if capture_size is None or capture_size in self._bcg_in_graph_sizes:
++                c.wait_until(c.num_layers - 1)
+ 
+     def _maybe_init_local_attn_builder(
+         self, model_runner: ModelRunner
+@@ -1186,6 +1433,14 @@ class FlashAttentionBackend(AttentionBackend):
+             metadata.cu_seqlens_k = torch.nn.functional.pad(
+                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
+             )
++            if self.dense_kv is not None:
++                if (
++                    seq_lens_cpu is not None
++                    and seq_lens_cpu.numel() == seqlens_in_batch.numel()
++                ):
++                    metadata.num_kv_tokens = int(seq_lens_cpu.sum())
++                elif forward_batch.seq_lens_sum is not None:
++                    metadata.num_kv_tokens = int(forward_batch.seq_lens_sum)
+ 
+             metadata.page_table = self.req_to_token_pool.req_to_token[
+                 forward_batch.req_pool_indices, : metadata.max_seq_len_k
+@@ -1438,9 +1693,11 @@ class FlashAttentionBackend(AttentionBackend):
+             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
+         return q, q_rope, k_rope, k_descale, v_descale
+ 
+-    def get_fused_kv_write_buffers(self, layer, forward_batch):
++    def get_fused_kv_write_buffers(self, layer, forward_batch, fp8_q=False):
++        fp8 = fp8_q and self.kv_cache_dtype == torch.float8_e4m3fn and self.kv_cache_dtype_str != "auto"
+         if (
+-            self.kv_cache_dtype != torch.bfloat16
++            self.kv_cache_dtype != torch.bfloat16 and not fp8
++            or fp8 and (layer.k_scale is not None or layer.v_scale is not None)
+             or self.use_mla
+             or layer.is_cross_attention
+             or self.kv_index_translator.is_translating
+@@ -1473,6 +1730,159 @@ class FlashAttentionBackend(AttentionBackend):
+                 return None
+         return (*buffers, locations)
+ 
++    def _window_extend_one_split(
++        self, forward_batch: ForwardBatch, layer: RadixAttention
++    ) -> bool:
++        if (
++            forward_batch.forward_mode.is_target_verify()
++            or forward_batch.extend_num_tokens is None
++            or layer.tp_k_head_num <= 0
++            or layer.tp_q_head_num < layer.tp_k_head_num
++        ):
++            return False
++        qpk = layer.tp_q_head_num // layer.tp_k_head_num
++        return (
++            3
++            * layer.tp_k_head_num
++            * -(-forward_batch.extend_num_tokens * qpk // 192)
++            >= -self._split_kv_sm_margin
++        )
++
++    def _extend_split_plan(
++        self,
++        forward_batch: ForwardBatch,
++        metadata: FlashAttentionMetadata,
++        layer: RadixAttention,
++        max_seqlen_q: int,
++        window_size: tuple[int, int],
++        use_cascade_attn: bool,
++    ) -> tuple[int, int]:
++        is_swa = tuple(window_size) != (-1, -1)
++        if not envs.SGLANG_MUSE_FA3_SPLIT_PLAN.get():
++            return (
++                1
++                if is_swa and metadata is self._bcg_md and max_seqlen_q >= 512
++                else self.num_splits
++            ), 0
++        margin = self._split_kv_sm_margin
++        if is_swa:
++            if metadata is self._bcg_md and max_seqlen_q >= 512:
++                return 1, 0
++            if (
++                margin
++                and not use_cascade_attn
++                and self._window_extend_one_split(forward_batch, layer)
++            ):
++                return 1, 0
++            return self.num_splits, 0
++        if (
++            not margin
++            or use_cascade_attn
++            or layer.head_dim != 64
++            or layer.tp_k_head_num <= 0
++            or layer.tp_q_head_num < layer.tp_k_head_num
++        ):
++            return self.num_splits, 0
++        # Calibrated on H200 (NODE_K1): gate sm_margin=-num_sms fallback at
++        # max_seqlen_q >= 576 to avoid 5-7% oversplitting on Q=512, KV=32K/65K.
++        sm_margin = margin if max_seqlen_q >= 576 else 0
++        if (
++            metadata is self._bcg_md
++            or metadata is self.full_cg_prefill_metadata
++            or torch.cuda.is_current_stream_capturing()
++        ):
++            return self.num_splits, sm_margin
++        if metadata.extend_split_plan is None:
++            plan = None
++            if (
++                not forward_batch.forward_mode.is_target_verify()
++                and forward_batch.extend_seq_lens_cpu is not None
++                and forward_batch.seq_lens_cpu is not None
++            ):
++                plan = plan_num_splits(
++                    list(forward_batch.extend_seq_lens_cpu),
++                    forward_batch.seq_lens_cpu.tolist(),
++                    layer.tp_q_head_num // layer.tp_k_head_num,
++                    layer.tp_k_head_num,
++                    -margin,
++                    sm_margin,
++                    layer.v_head_dim,
++                )
++            metadata.extend_split_plan = plan or False
++        return metadata.extend_split_plan or (self.num_splits, sm_margin)
++
++    def _dense_extend_kv(
++        self,
++        layer: RadixAttention,
++        forward_batch: ForwardBatch,
++        rows: int,
++        page_table: torch.Tensor,
++        window_size: tuple[int, int],
++        caches: tuple[torch.Tensor, torch.Tensor],
++    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
++        # Dense K/V (TMA) runs FA3 3-7% faster than paged cp.async when the
++        # gathered context fits in the 32 MiB reusable scratch buffer.
++        if not envs.SGLANG_MUSE_FA3_SPLIT_PLAN.get():
++            return None
++        metadata = self.forward_metadata
++        if (
++            self.dense_kv is None
++            or metadata is None
++            or metadata is self.full_cg_prefill_metadata
++            or metadata is self._bcg_md
++            or torch.cuda.is_current_stream_capturing()
++            or page_table is not metadata.page_table
++            or window_size != (-1, -1)
++            or not forward_batch.forward_mode.is_extend_without_speculative()
++            or forward_batch.extend_num_tokens is None
++            or rows != forward_batch.extend_num_tokens
++            or metadata.cu_seqlens_k is None
++            or layer.tp_k_head_num <= 0
++            or layer.tp_q_head_num < layer.tp_k_head_num
++        ):
++            return None
++        n = metadata.num_kv_tokens
++        k_cache, v_cache = caches
++        if (
++            not k_cache[0].is_contiguous()
++            or not v_cache[0].is_contiguous()
++            or k_cache[0].nbytes != v_cache[0].nbytes
++            or k_cache.dtype != v_cache.dtype
++        ):
++            return None
++        row = k_cache[0].nbytes
++        group = layer.tp_q_head_num // layer.tp_k_head_num
++        if (
++            not 0 < n * row <= self.dense_kv[0].numel()
++            or 8192 % row != 0
++            or rows * group < 80 * layer.head_dim
++        ):
++            return None
++        slots = metadata.dense_kv_slots
++        if slots is None:
++            cu_seqlens_k = metadata.cu_seqlens_k.long()
++            pos = torch.arange(n, device=self.device)
++            seq = torch.searchsorted(cu_seqlens_k, pos, right=True) - 1
++            slots = metadata.dense_kv_slots = page_table[seq, pos - cu_seqlens_k[seq]]
++        out = self.dense_kv.view(2, -1)[:, : n * row]
++        k_u8 = k_cache.flatten(1).view(torch.uint8)
++        v_u8 = v_cache.flatten(1).view(torch.uint8)
++        _gather_kv_rows[(triton.cdiv(n * row, 8192),)](
++            k_u8,
++            v_u8,
++            slots,
++            out[0],
++            out[1],
++            n,
++            k_u8.stride(0),
++            v_u8.stride(0),
++            row,
++        )
++        return (
++            out[0].view(k_cache.dtype).view(n, layer.tp_k_head_num, layer.head_dim),
++            out[1].view(v_cache.dtype).view(n, layer.tp_v_head_num, layer.v_head_dim),
++        )
++
+     def forward_extend(
+         self,
+         q: torch.Tensor,
+@@ -1679,6 +2089,13 @@ class FlashAttentionBackend(AttentionBackend):
+                     page_table = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                         metadata.page_table
+                     ).to(torch.int32)
++                    if (
++                        envs.SGLANG_MUSE_FA3_SPLIT_PLAN.get()
++                        and not torch.cuda.is_current_stream_capturing()
++                        and metadata is not self.full_cg_prefill_metadata
++                        and metadata is not self._bcg_md
++                    ):
++                        metadata.swa_page_table = page_table
+             cu_seqlens_q = metadata.cu_seqlens_q
+             cache_seqlens = metadata.cache_seqlens_int32
+             max_seqlen_q = metadata.max_seq_len_q
+@@ -1785,9 +2202,117 @@ class FlashAttentionBackend(AttentionBackend):
+                     out=_fa_out,
+                     **kwargs,
+                 )
++            elif (
++                causal
++                and not (use_local_attn or use_cascade_attn or return_lse or kwargs)
++                and (
++                    dense_kv := self._dense_extend_kv(
++                        layer,
++                        forward_batch,
++                        q.shape[0],
++                        page_table,
++                        window_size,
++                        (key_cache, value_cache),
++                    )
++                )
++                is not None
++            ):
++                plan_splits, plan_sm_margin = self._extend_split_plan(
++                    forward_batch,
++                    metadata,
++                    layer,
++                    max_seqlen_q,
++                    window_size,
++                    use_cascade_attn,
++                )
++                result = flash_attn_varlen_func(
++                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
++                    k=dense_kv[0],
++                    v=dense_kv[1],
++                    cu_seqlens_q=cu_seqlens_q,
++                    cu_seqlens_k=cu_seqlens_k,
++                    max_seqlen_q=max_seqlen_q,
++                    max_seqlen_k=page_table.shape[1],
++                    softmax_scale=layer.scaling,
++                    causal=causal,
++                    window_size=window_size,
++                    softcap=layer.logit_cap,
++                    num_splits=plan_splits,
++                    sm_margin=plan_sm_margin,
++                    return_softmax_lse=return_lse,
++                    out=_fa_out,
++                    ver=self.fa_impl_ver,
++                )
+             else:
++                q_view = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
++                call_window_size = window_size
++                if (
++                    self.is_draft_runner and self.fa_impl_ver == 4
++                    and forward_batch.forward_mode.is_target_verify()
++                    and forward_batch.spec_algorithm.is_dflash()
++                    and is_swa_layer and not causal and self.topk <= 1
++                    and not kwargs and not return_lse and not use_local_attn
++                    and metadata.swa_spec_metadata is None and _fa_out is None
++                    and q_view.shape[0] == page_table.shape[0] * max_seqlen_q
++                ):
++                    q_view = q_view.unflatten(0, (page_table.shape[0], max_seqlen_q))
++                    cu_seqlens_q = None
++                    # Bottom-right local masking (mask.py) guarantees window_size_right =
++                    # max_seqlen_q - 1 produces bit-identical bounds for every row_idx >= 0
++                    # while cutting FA4 _num_splits_heuristic seqlen_k_loaded from 4,223 ->
++                    # 2,183 (33 -> 18 N-blocks) with zero extra CuTe JIT compilations.
++                    if (
++                        max_seqlen_q > 0
++                        and call_window_size[1] > max_seqlen_q - 1
++                    ):
++                        call_window_size = (call_window_size[0], max_seqlen_q - 1)
++                plan_splits, plan_sm_margin = self._extend_split_plan(
++                    forward_batch,
++                    metadata,
++                    layer,
++                    max_seqlen_q,
++                    call_window_size,
++                    use_cascade_attn,
++                )
++                swa_sched_meta = None
++                if (
++                    envs.SGLANG_MUSE_FA3_SHARED_SWA_PLAN.get()
++                    and is_swa_layer
++                    and self.fa_impl_ver == 3
++                    and self._get_scheduler_metadata is not None
++                    and not self._disable_scheduler_metadata_precompute
++                    and forward_batch.forward_mode.is_target_verify()
++                    and not use_cascade_attn
++                    and not use_local_attn
++                    and not kwargs
++                ):
++                    if (
++                        layer.layer_id <= metadata.swa_plan_layer
++                        or metadata.swa_plan_window != call_window_size
++                        or metadata.swa_scheduler_metadata is None
++                    ):
++                        metadata.swa_scheduler_metadata = self._get_scheduler_metadata(
++                            batch_size=len(cache_seqlens),
++                            max_seqlen_q=max_seqlen_q,
++                            max_seqlen_k=page_table.shape[1] * self.page_size,
++                            num_heads=layer.tp_q_head_num,
++                            num_heads_k=layer.tp_k_head_num,
++                            headdim=layer.head_dim,
++                            headdim_v=layer.v_head_dim,
++                            cache_seqlens=cache_seqlens,
++                            qkv_dtype=q_view.dtype,
++                            cu_seqlens_q=cu_seqlens_q,
++                            page_size=self.page_size,
++                            causal=causal,
++                            window_size=call_window_size,
++                            has_softcap=layer.logit_cap > 0,
++                            num_splits=plan_splits,
++                        )
++                        metadata.swa_plan_window = call_window_size
++                    metadata.swa_plan_layer = layer.layer_id
++                    swa_sched_meta = metadata.swa_scheduler_metadata
+                 result = flash_attn_with_kvcache(
+-                    q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
++                    q=q_view,
+                     k_cache=key_cache,
+                     v_cache=value_cache,
+                     page_table=page_table,
+@@ -1797,10 +2322,12 @@ class FlashAttentionBackend(AttentionBackend):
+                     max_seqlen_q=max_seqlen_q,
+                     softmax_scale=layer.scaling,
+                     causal=False if use_cascade_attn else causal,
+-                    window_size=window_size,
++                    window_size=call_window_size,
+                     softcap=layer.logit_cap,
+                     return_softmax_lse=use_cascade_attn or return_lse,
+-                    num_splits=self.num_splits,
++                    num_splits=plan_splits,
++                    sm_margin=plan_sm_margin,
++                    scheduler_metadata=swa_sched_meta,
+                     out=_fa_out,
+                     ver=self.fa_impl_ver,
+                     **kwargs,
+@@ -2981,6 +3508,12 @@ class FlashAttentionBackend(AttentionBackend):
+                 else None
+             ),
+             skip_page_table=translated,
++            swa_window=(
++                swa_w := (self.sliding_window_size + 256)
++                if (self.has_swa and not self.is_prefill_aware_swa)
++                else 0
++            ),
++            swa_only=bool(swa_w and getattr(self.token_to_kv_pool, "full_layer_nums", None) == 0),
+         )
+         if translated:
+             # The plan's table reaches `cache_seqlens_int32`, which the kernels
+diff --git a/python/sglang/srt/mem_cache/allocation_sizing.py b/python/sglang/srt/mem_cache/allocation_sizing.py
+index e03a79f66d..a9e42e08d5 100644
+--- a/python/sglang/srt/mem_cache/allocation_sizing.py
++++ b/python/sglang/srt/mem_cache/allocation_sizing.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ from sglang.srt.runtime_context import (
++    get_model,
+     get_parallel,
+     get_schedule,
+     get_spec,
+@@ -44,6 +45,8 @@ def get_alloc_len_per_decode() -> int:
+     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+ 
+     spec_algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
++    if (copy_width := _dflash_copy_width(spec_algo)) > (spec_tokens or 0):
++      spec_tokens = copy_width
+     if spec_algo.is_uno():
+         if spec_tokens is None:
+             raise RuntimeError("UNO requires speculative_num_draft_tokens")
+@@ -113,4 +116,28 @@ def get_req_to_token_extra_context_len() -> int:
+             # UNO's double-buffer reserve applies at every page size. Larger
+             # pages may additionally round the allocation up by page_size - 1.
+             extra = max(extra, get_alloc_reserve_per_decode() + page_size - 1)
++        if _dflash_copy_width(spec_algo) > (max_speculative_num_draft_tokens() or 0):
++          extra = max(extra, get_alloc_reserve_per_decode() + get_alloc_len_per_decode() + page_size - 1)
+     return extra
++def _dflash_copy_width(spec_algo) -> int:
++    if not spec_algo.is_dflash():
++        return 0
++    from sglang.srt.speculative.dflash_prompt_lookup import COPY_WIDTH
++
++    return COPY_WIDTH
++
++
++def rope_cache_positions(max_position: int, headroom: int = 256) -> int:
++    """Size RoPE cos/sin tables to configured context_length + headroom.
++
++    When ``--context-length`` is explicitly reduced below ``max_position``
++    (e.g. 131072), caps the RoPE cache to ``min(max_position, context_length + extra)``
++    to reclaim ~672 MiB across target and draft models. When unset or >=
++    ``max_position`` (e.g. 1M context), preserves full ``max_position + extra``
++    so verify/copy positions near max_position never truncate or read OOB.
++    """
++    extra = max(headroom, get_req_to_token_extra_context_len())
++    context_length = get_model().context_length
++    if context_length and context_length < max_position:
++        return min(max_position + extra, context_length + extra)
++    return max_position + extra
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 84f52dbbf9..e29a27b720 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3005,6 +3005,14 @@ class KVCacheConfigurator:
+         )
+ 
+         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
++        from sglang.srt.arg_groups.muse_spark_hook import _muse_spark_arch_of
++
++        if _muse_spark_arch_of(self.model_config.hf_config):
++            slack_gb += (
++                envs.SGLANG_MUSE_SP_RESERVE_GB_PER_32K.get()
++                * max(get_schedule().chunked_prefill_size or 0, 0)
++                / 32768
++            )
+         # Every prefill batch fits a captured bucket when batches are capped at the
+         # request slots; the exemption also needs an explicit Mamba size: a larger
+         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index d7d45ccc7d..70337178a9 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ import contextlib
+ import inspect
+ import logging
++import os
+ import time
+ from dataclasses import dataclass
+ from typing import List, Optional, Union
+@@ -926,7 +927,12 @@ class ModelRunner:
+                 num_tokens_per_req,
+                 gathered_buffer_required=any(self.decode_graph_gather_requirements()),
+             )
+-            max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
++            top_bs = max(capture_bs)
++            if self.spec_algorithm.is_dflash() and not self.is_draft_worker:
++                from sglang.srt.speculative import dflash_prompt_lookup as pl
++
++                top_bs = max(top_bs, pl.max_verify_entries_for(top_bs))
++            max_rows = max(max_rows, top_bs * num_tokens_per_req)
+         return max_rows
+ 
+     @property
+@@ -1308,28 +1314,49 @@ class ModelRunner:
+             load_format=draft_load_format,
+         )
+ 
+-        with self._load_format_scope(draft_load_format):
+-            loaded = load_model_with_memory_saver(
+-                model_config=self.model_config,
+-                load_config=self.load_config,
+-                device=self.device,
+-                gpu_id=self.gpu_id,
+-                memory_saver_adapter=self.memory_saver_adapter,
+-                is_draft_worker=self.is_draft_worker,
+-            )
+-        self.loader = loaded.loader
+-        self.model = loaded.model
+-        current_platform.post_load_model(self.model)
+-        self.startup_weight_load = loaded.startup_weight_load
+-        if loaded.remote_instance_weight_info is not None:
+-            self.remote_instance_weight_transporter.weight_info = (
+-                loaded.remote_instance_weight_info
+-            )
++        _protect_alloc = (
++            self.device == "cuda"
++            and not self.is_draft_worker
++            and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
++            and not os.environ.get("PYTORCH_ALLOC_CONF")
++            and "MuseSparkForConditionalGeneration"
++            in (getattr(self.model_config.hf_config, "architectures", None) or ())
++        )
++        if _protect_alloc:
++            # Prevent the PyTorch caching allocator from splitting >32 MiB
++            # expert weight blocks during checkpoint load and SM90 repack,
++            # reclaiming ~1 GiB of stranded fragmentation before KV sizing.
++            torch.cuda.memory._set_allocator_settings("max_split_size_mb:32")
++        try:
++            with self._load_format_scope(draft_load_format):
++                loaded = load_model_with_memory_saver(
++                    model_config=self.model_config,
++                    load_config=self.load_config,
++                    device=self.device,
++                    gpu_id=self.gpu_id,
++                    memory_saver_adapter=self.memory_saver_adapter,
++                    is_draft_worker=self.is_draft_worker,
++                )
++            self.loader = loaded.loader
++            self.model = loaded.model
++            current_platform.post_load_model(self.model)
++            self.startup_weight_load = loaded.startup_weight_load
++            if loaded.remote_instance_weight_info is not None:
++                self.remote_instance_weight_transporter.weight_info = (
++                    loaded.remote_instance_weight_info
++                )
+ 
+-        if not self.is_draft_worker:
+-            get_offloader().post_init()
++            if not self.is_draft_worker:
++                get_offloader().post_init()
+ 
+-        self.maybe_precompile_model_kernels_after_loading()
++            self.maybe_precompile_model_kernels_after_loading()
++        finally:
++            if _protect_alloc:
++                torch.cuda.synchronize()
++                torch.cuda.empty_cache()
++                torch.cuda.memory._set_allocator_settings(
++                    f"max_split_size_mb:{1 << 40}"
++                )
+         install_monokernel_forward(
+             model=self.model,
+             hf_config=self.model_config.hf_config,
+@@ -1896,6 +1923,8 @@ class ModelRunner:
+         # should_advance_eplb_counter is always True on non-hip platform
+         if self.eplb_manager is not None and should_advance_eplb_counter(forward_batch):
+             self.eplb_manager.on_forward_pass_end()
++        elif self.eplb_manager is None and not self.is_draft_worker and hasattr(self.model, "on_forward_end"):
++            self.model.on_forward_end(forward_batch)
+ 
+         if dumper.may_enable:
+             dumper.step()
+@@ -2059,6 +2088,10 @@ class ModelRunner:
+                     )
+                 can_run_graph = True
+             else:
++                n, seen = forward_batch.positions.shape[0], getattr(self, "eager_tokens_cached", 0)
++                if n > seen > 0 and not self.is_draft_worker:
++                  current_platform.empty_cache()
++                self.eager_tokens_cached = max(seen, n)
+                 # Eager: decode / extend / idle dispatched inside the runner.
+                 ret = self.eager_runner.execute(
+                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
+diff --git a/python/sglang/srt/model_executor/pool_configurator.py b/python/sglang/srt/model_executor/pool_configurator.py
+index 5cf47c00dc..0e6df07bc0 100644
+--- a/python/sglang/srt/model_executor/pool_configurator.py
++++ b/python/sglang/srt/model_executor/pool_configurator.py
+@@ -759,6 +759,13 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
+                 )
+ 
+         self._draft_cell_size = _dflash_draft_cell_size(kvc)
++        draft_config = kvc.spec_aux_config.draft_model_config
++        if (
++            draft_config is not None
++            and draft_config.is_hybrid_swa
++            and not draft_config.full_attention_layer_ids
++        ):
++            self._draft_cell_size *= self._swa_full_tokens_ratio
+         self._fused_full_entry = kvc.fused_entry_bytes("full")
+         self._fused_swa_entry = kvc.fused_entry_bytes("swa")
+         if self._fused_full_entry is not None or self._fused_swa_entry is not None:
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index dc70e10686..83c46d32da 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -53,6 +53,7 @@ from sglang.srt.layers.attention.graph_variants import (
+     Dsv41CandidateGraphVariants,
+     create_attention_graph_variants,
+     create_dsv41_candidate_graph_variants,
++    create_dflash_copy_graph_variants,
+ )
+ from sglang.srt.layers.cp.utils import is_mla_cp_enabled
+ from sglang.srt.layers.dp_attention import (
+@@ -390,6 +391,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             self.captured_req_width,
+             gathered_buffer_required=self.require_gathered_buffer,
+         )
++        if self.attention_graph_variants is None:
++          self.attention_graph_variants = create_dflash_copy_graph_variants(
++              model_runner, self.capture_forward_mode, self.capture_bs)
+         self.max_bs = max(self.capture_bs)
+         if KTRANSFORMERS_AVAILABLE:
+             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+@@ -1333,6 +1337,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             attention_variants = (
+                 variants.capture_labels if variants is not None else (None,)
+             )
++            if hasattr(variants, "labels_for"):
++              attention_variants = variants.labels_for(bs)
+             if get_parallel().tp_rank == 0:
+                 avail_mem = get_available_gpu_memory(
+                     self.model_runner.device,
+@@ -1926,13 +1932,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             )
+ 
+     def _resolve_skips_prefilled_inputs(self) -> bool:
+-        """The DSpark target verify runner, whose verify batches are pre-planned by
+-        prepare_for_verify and then replayed from the same tensors."""
++        """The DSpark / DFlash target verify runner, whose verify batches are
++        pre-planned by prepare_for_verify and then replayed from the same tensors."""
++        spec = self.model_runner.spec_algorithm
+         return (
+-            envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
+-            and not self.model_runner.is_draft_worker
++            not self.model_runner.is_draft_worker
+             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+-            and self.model_runner.spec_algorithm.is_dspark()
++            and (
++                (
++                    envs.SGLANG_OPT_DFLASH_SKIP_PREFILLED_INPUTS.get()
++                    and spec.is_dflash()
++                )
++                or (
++                    envs.SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS.get()
++                    and spec.is_dspark()
++                )
++            )
+         )
+ 
+     def _glues_target_verify_metadata(self) -> bool:
+diff --git a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+index 5587d0d08e..6710d5b479 100644
+--- a/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py
+@@ -167,7 +167,14 @@ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int
+     Dummy capture batches bypass eager padding. Unequal shards can mismatch
+     collectives when a dense FFN runs with moe_dense_tp_size=1.
+     """
+-    return sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
++    sizes = sorted(set(capture_tokens))
++    extra = []
++    for lo, hi in zip(sizes, sizes[1:]):
++      step = hi - lo
++      while lo >= 512 and step%64 == 0 and step*16 > hi:
++        step //= 2
++      extra += range(lo+step, hi, step)
++    return sorted({get_cuda_graph_max_batch_size(n) for n in sizes + extra})
+ 
+ 
+ def _chunked_prefix_variant(num_chunks: int) -> str:
+@@ -442,7 +449,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+             hidden_size=input_embeds_hidden_size,
+             dtype=self.model_runner.dtype,
+             enable_mamba_track=self.mamba_track_enabled,
+-            enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
++            enable_input_embeds=(ie := self._use_draft_input_embeds or self.is_multimodal and not getattr(self.model_runner.model, "captures_input_ids", False)),
+             pp_size=self.pp_size,
+             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
+             hc_hidden_size=getattr(
+@@ -477,7 +484,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+             require_gathered_buffer=require_gathered_buffer(),
+             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
+             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
+-            register_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
++            register_input_embeds=ie,
+             source=self.buffers,
+         )
+ 
+@@ -1352,7 +1359,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         ):
+             return False
+         if contains_mm_inputs and (
+-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
++            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft or not self.buffer_registry.has_slot("input_embeds")
+         ):
+             return False
+         # Full replay bypasses forward_extend's Python image-mask guard.
+@@ -2120,6 +2127,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                 forward_batch.spec_info.hidden_states
+             )
+ 
++        static_forward_batch._source_for_final_rows = forward_batch
+         metadata_forward_batch = forward_batch
+         if self.enable_cp_bcg_capture:
+             assert self.prefill_cp_bcg_input is not None
+@@ -2287,6 +2295,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+         ):
+             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
+         logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
++        lm = getattr(getattr(self.model_runner.model, "model", None), "language_model", None)
++        taps_sharded = bool(getattr(lm, "tap_sharded", False))
+         return LogitsProcessorOutput(
+             next_token_logits=(
+                 output.next_token_logits[:logits_rows]
+@@ -2294,9 +2304,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
+                 else None
+             ),
+             hidden_states=(
+-                output.hidden_states[: self.raw_num_tokens]
+-                if output.hidden_states is not None
+-                else None
++                output.hidden_states
++                if (output.hidden_states is not None and taps_sharded)
++                else (
++                    output.hidden_states[: self.raw_num_tokens]
++                    if output.hidden_states is not None
++                    else None
++                )
+             ),
+             last_hidden_states=(
+                 output.last_hidden_states[: self.raw_num_tokens]
+diff --git a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+index f89716a8e6..03809537db 100644
+--- a/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
++++ b/python/sglang/srt/model_executor/runner_backend/breakable_cuda_graph_backend.py
+@@ -18,6 +18,7 @@ No torch.compile.
+ 
+ from __future__ import annotations
+ 
++import gc
+ from contextlib import contextmanager
+ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+ 
+@@ -26,6 +27,7 @@ import torch
+ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+     set_graph_pool_id,
+ )
++from sglang.srt.environ import envs
+ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+ from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
+     BaseCudaGraphBackend,
+@@ -126,12 +128,22 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
+             if post_warmup_hook is not None:
+                 post_warmup_hook()
+ 
++        def eager_run():
++            out = forward_fn()
++            if post_warmup_hook is not None:
++                post_warmup_hook()
++            return out
++
++        self._precarve.fit(eager_run, self._tp_group.cpu_group)
+         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
+         size = shape_key.size
+         if self._shared_output_buffer is None:
+             capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
+                 warmup_out
+             )
++            if not self._debug_eager:
++                warmup_out = self._alloc_full_buffer(warmup_out, 0)
++                torch.cuda.empty_cache()
+             if capacity_rows is None:
+                 capacity_rows = size
+             self._shared_output_buffer = self._alloc_full_buffer(
+@@ -268,8 +280,15 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
+ 
+     @contextmanager
+     def replay_session(self):
+-        with enable_breakable_cuda_graph():
+-            yield
++        defer_gc = envs.SGLANG_OPT_MUSE_PREFILL_GC_DEFER.get() and gc.isenabled()
++        if defer_gc:
++            gc.disable()
++        try:
++            with enable_breakable_cuda_graph():
++                yield
++        finally:
++            if defer_gc:
++                gc.enable()
+ 
+     def replay(
+         self,
+diff --git a/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py b/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
+index f8b529581d..6230951f50 100644
+--- a/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
++++ b/python/sglang/srt/model_executor/runner_backend/cuda_graph_dedup_mixin.py
+@@ -24,6 +24,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_ut
+ from sglang.srt.utils import get_bool_env_var
+ 
+ logger = logging.getLogger(__name__)
++_OWN_EXEC_CAP = 256
+ 
+ 
+ def dedup_update(graph_exec: int, raw_graph: int) -> tuple[bool, str]:
+@@ -106,6 +107,7 @@ def kernel_node_payload(node):
+     opaque_cluster = (
+         any(attr_values.get("clusterDim", (0, 0, 0)))
+         and "preferredClusterDim" not in attr_values
++        and torch.cuda.get_device_capability()[0] >= 10
+     )
+     # Grid dimensions vary across buckets and are validated by the exec update.
+     return (
+@@ -125,7 +127,12 @@ def graph_node_payload(node):
+             payload = kernel_node_payload(node)
+         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
+             params = checkCudaErrors(cuda_drv.cuGraphMemcpyNodeGetParams(node))
+-            payload = (int(params.srcMemoryType), int(params.dstMemoryType))
++            multi_dim = int(params.Height) > 1 or int(params.Depth) > 1
++            payload = (
++                int(params.srcMemoryType),
++                int(params.dstMemoryType),
++                int(node) if multi_dim else None,
++            )
+         case cuda_drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET:
+             params = checkCudaErrors(cuda_drv.cuGraphMemsetNodeGetParams(node))
+             payload = (int(params.elementSize),)
+@@ -195,6 +202,7 @@ class DedupedCudaGraph:
+     original_graph: object | None
+     registry: DedupedCudaGraphRegistry
+     group: GraphExecGroup | None = None
++    own_exec: int | None = None
+ 
+     def replay(self, stream: int | None = None) -> None:
+         if stream is None:
+@@ -224,15 +232,24 @@ class DedupedCudaGraphRegistry:
+         signature = graph_signature(raw_graph)
+         graph = DedupedCudaGraph(raw_graph, captured_graph, self)
+ 
+-        group = self.groups.get(signature)
+-        if group is not None:
++        i = 0
++        detail = ""
++        while (group := self.groups.get((signature, i))) is not None:
+             # An incompatible cudaGraphExecUpdate does not modify the executable.
+             ok, detail = dedup_update(group.graph_exec, graph.raw_graph)
+-            assert ok, f"CUDA graph dedup register update failed ({detail})"
++            if not ok:
++                self._log_refusal(group, graph, "register")
++                group.current_raw_graph = 0
++                i += 1
++                continue
+             group.current_raw_graph = graph.raw_graph
+             graph.group = group
+             group.graphs.append(graph)
+             return graph
++        if i:
++            logger.warning(
++                "CUDA graph dedup update failed (%s): extra exec %d", detail, i
++            )
+ 
+         group = GraphExecGroup(
+             graph_exec=self.instantiate(graph.raw_graph),
+@@ -240,9 +257,22 @@ class DedupedCudaGraphRegistry:
+             graphs=[graph],
+         )
+         graph.group = group
+-        self.groups[signature] = group
++        self.groups[(signature, i)] = group
+         return graph
+ 
++    def _log_refusal(self, group: GraphExecGroup, graph: DedupedCudaGraph, where: str) -> None:
++        cuda_rt.cudaGetLastError()
++        self.refused = n = getattr(self, "refused", 0) + 1
++        if n > 4 and n & (n - 1):
++            return
++        logger.warning(
++            "CUDA graph dedup update refused #%d at %s: stats=%s free=%s",
++            n,
++            where,
++            self.stats(),
++            torch.cuda.mem_get_info(),
++        )
++
+     def seal(self) -> None:
+         self.sealed = True
+ 
+@@ -260,13 +290,26 @@ class DedupedCudaGraphRegistry:
+ 
+         raw_graph = graph.raw_graph
+         graph_exec = group.graph_exec
+-        if group.current_raw_graph != raw_graph:
++        if graph.own_exec is not None:
++            graph_exec = graph.own_exec
++        elif group.current_raw_graph != raw_graph:
+             ok, detail = dedup_update(graph_exec, raw_graph)
+-            assert ok, (
+-                "CUDA graph dedup replay update failed "
+-                f"({detail}); captured graph is not compatible with its dedup group"
+-            )
+-            group.current_raw_graph = raw_graph
++            group.current_raw_graph = raw_graph if ok else 0
++            if not ok:
++                self._log_refusal(group, graph, "replay")
++                if (n := getattr(self, "own_execs", 0)) < _OWN_EXEC_CAP:
++                    self.own_execs = n + 1
++                    logger.warning(
++                        "CUDA graph dedup update failed at replay (%s): own exec %d",
++                        detail,
++                        n + 1,
++                    )
++                    graph_exec = graph.own_exec = self.instantiate(raw_graph)
++                else:
++                    checkCudaErrors(cuda_rt.cudaStreamSynchronize(stream))
++                    self.destroy_exec(graph_exec)
++                    graph_exec = group.graph_exec = self.instantiate(raw_graph)
++                    group.current_raw_graph = raw_graph
+ 
+         checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
+ 
+@@ -276,6 +319,9 @@ class DedupedCudaGraphRegistry:
+         for group in self.groups.values():
+             self.destroy_exec(group.graph_exec)
+             for graph in group.graphs:
++                if graph.own_exec is not None:
++                    self.destroy_exec(graph.own_exec)
++                    graph.own_exec = None
+                 if graph.original_graph is not None:
+                     graph.original_graph.reset()
+                 graph.original_graph = None
+diff --git a/python/sglang/srt/model_executor/runner_utils/pool.py b/python/sglang/srt/model_executor/runner_utils/pool.py
+index fb259065bb..42f1fe7f48 100644
+--- a/python/sglang/srt/model_executor/runner_utils/pool.py
++++ b/python/sglang/srt/model_executor/runner_utils/pool.py
+@@ -124,11 +124,64 @@ def get_or_create_global_graph_capture_stream() -> Any:
+     return get_stream(_CAPTURE_STREAM_NAME)
+ 
+ 
++def _first_span_kept_free_bytes():
++    pool = get_global_graph_memory_pool()
++    pool_id = tuple(pool or ())
++    free_bytes = 0
++    for segment in torch.cuda.memory_snapshot(include_traces=False):
++        segment_pool = tuple(segment["segment_pool_id"])
++        if segment_pool == pool_id:
++            return None
++        if segment_pool == (0, 0) and segment["segment_type"] == "large":
++            free_bytes += segment["total_size"] - segment["allocated_size"]
++    return free_bytes
++
++
++def _max_over_ranks(values, cpu_group):
++    if torch.distributed.get_world_size(cpu_group) == 1:
++        return values
++    value = torch.tensor(values, dtype=torch.int64)
++    torch.distributed.all_reduce(
++        value, op=torch.distributed.ReduceOp.MAX, group=cpu_group
++    )
++    return value.tolist()
++
++
++def _runs_in_one_span(forward_fn, nbytes, cpu_group):
++    stream = torch.cuda.current_stream().cuda_stream
++    pool = torch.cuda.MemPool()
++    with torch.cuda.use_mem_pool(pool):
++        try:
++            span = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
++        except torch.OutOfMemoryError:
++            span = None
++        (failed,) = _max_over_ranks([span is None], cpu_group)
++        del span
++        if not failed:
++            forward_fn()
++    torch.cuda.synchronize()
++    segments = torch.cuda.memory_snapshot(pool.id, include_traces=False)
++    spans = sum(
++        s["segment_type"] == "large" and s["stream"] == stream for s in segments
++    )
++    clean = (
++        not failed
++        and bool(segments)
++        and all(s["allocated_size"] == 0 for s in segments)
++    )
++    del pool
++    torch.cuda.empty_cache()
++    return _max_over_ranks([spans != 1, not clean], cpu_group)
++
++
+ class GraphPoolPrecarve:
+     """Pre-carve the memory pool to reduce fragmentation."""
+ 
+     def __init__(self) -> None:
+         self.nbytes = 0
++        self.reach = None
++        self.live_peak = 0
++        self.left_allocated = 0
+         self.minted = False
+ 
+     @contextmanager
+@@ -145,9 +198,46 @@ class GraphPoolPrecarve:
+         torch.cuda.empty_cache()
+         torch.cuda.reset_peak_memory_stats()
+         base = torch.cuda.memory_stats()["reserved_bytes.all.current"]
++        base_allocated = torch.cuda.memory_stats()["allocated_bytes.all.current"]
++        kept = _first_span_kept_free_bytes()
+         yield
+         torch.cuda.synchronize()
+-        self.nbytes = torch.cuda.memory_stats()["reserved_bytes.all.peak"] - base
++        stats = torch.cuda.memory_stats()
++        self.nbytes = stats["reserved_bytes.all.peak"] - base
++        self.live_peak = stats["allocated_bytes.all.peak"] - base_allocated
++        self.left_allocated = stats["allocated_bytes.all.current"] - base_allocated
++        self.reach = None if kept is None else self.nbytes + kept
++
++    def fit(self, forward_fn, cpu_group) -> None:
++        if self.minted or self.reach is None:
++            return
++        (stateful,) = _max_over_ranks([self.left_allocated > 0], cpu_group)
++        if stateful:
++            return
++        granule = _PRECARVE_GRANULARITY
++        own_reach = -(-self.reach // granule) * granule
++        live_peak, hi = _max_over_ranks([self.live_peak, own_reach], cpu_group)
++        lo, runs = live_peak // granule * granule, 0
++        while hi - lo > granule:
++            mid = (lo + hi) // 2 // granule * granule
++            misfit, unusable = _runs_in_one_span(forward_fn, mid, cpu_group)
++            runs += 1
++            if unusable:
++                logger.warning(
++                    "Graph pool span fit stopped: a rank could not allocate, read or empty a probe pool"
++                )
++                return
++            hi, lo = (hi, mid) if misfit else (mid, lo)
++        fitted = min(hi, own_reach)
++        logger.info(
++            "Graph pool first span fitted: %.2f GB (carve %.2f GB, reach %.2f GB, live peak %.2f GB, %d eager runs)",
++            fitted / 2**30,
++            self.nbytes / 2**30,
++            own_reach / 2**30,
++            self.live_peak / 2**30,
++            runs,
++        )
++        self.nbytes = fitted
+ 
+     def mint(self) -> None:
+         """Pre-allocate the space"""

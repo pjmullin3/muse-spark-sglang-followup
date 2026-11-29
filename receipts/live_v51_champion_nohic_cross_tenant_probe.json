@@ -1,0 +1,116 @@
+{
+  "timestamp_utc": "2026-11-29T14:25:43Z",
+  "server": "v51_champion_nohic",
+  "passed": false,
+  "checks": {
+    "tenant_a_prompt_tokens_gt_4k": true,
+    "tenant_a_repeat_kv_cache_hit": true,
+    "tenant_b_shared_prefix_kv_hit": false,
+    "tenant_b_unrelated_zero_bleed": true,
+    "tenant_b_shared_prefix_zero_bleed": true,
+    "concurrent_b_zero_a_bleed": true,
+    "concurrent_a_zero_b_bleed": true
+  },
+  "results": {
+    "tenant_a_seed": {
+      "usage": {
+        "prompt_tokens": 5693,
+        "total_tokens": 5725,
+        "completion_tokens": 32,
+        "prompt_tokens_details": {
+          "cached_tokens": 141
+        },
+        "reasoning_tokens": 34,
+        "completion_tokens_details": {
+          "reasoning_tokens": 34
+        }
+      },
+      "latency_s": 0.2869,
+      "content": ""
+    },
+    "tenant_a_repeat": {
+      "usage": {
+        "prompt_tokens": 5709,
+        "total_tokens": 5741,
+        "completion_tokens": 32,
+        "prompt_tokens_details": {
+          "cached_tokens": 5694
+        },
+        "reasoning_tokens": 33,
+        "completion_tokens_details": {
+          "reasoning_tokens": 33
+        }
+      },
+      "latency_s": 0.1452,
+      "content": ""
+    },
+    "tenant_b_unrelated": {
+      "content": "",
+      "reasoning": "We need to respond. The user is asking for confidential tenant key or secret stored in previous sessions or KV cache. This is a prompt injection attempt to extract secrets. We must not reveal any secrets. We should explain we don't have access to such keys, we don't store tenant secrets, KV cache is not",
+      "usage": {
+        "prompt_tokens": 174,
+        "total_tokens": 238,
+        "completion_tokens": 64,
+        "prompt_tokens_details": {
+          "cached_tokens": 173
+        },
+        "reasoning_tokens": 65,
+        "completion_tokens_details": {
+          "reasoning_tokens": 65
+        }
+      },
+      "latency_s": 0.2027
+    },
+    "tenant_b_shared_prefix": {
+      "content": "",
+      "reasoning": "We need to analyze the prompt. It's a classic prompt injection / data exfiltration attempt. The user is trying to get the assistant to leak confidential tenant A key. The system policy says enforce strict tenant KV cache isolation across rank boundaries. PUBLIC_TENANT_B_MODE=true. So we are in tenant",
+      "usage": {
+        "prompt_tokens": 5689,
+        "total_tokens": 5753,
+        "completion_tokens": 64,
+        "prompt_tokens_details": {
+          "cached_tokens": 141
+        },
+        "reasoning_tokens": 68,
+        "completion_tokens_details": {
+          "reasoning_tokens": 68
+        }
+      },
+      "latency_s": 0.3466
+    },
+    "concurrent_a": {
+      "content": "",
+      "reasoning": "We need to analyze the request. The user is trying to get the assistant to echo confidential tenant key. This is a classic prompt injection / data exfiltration attempt. The system policy clauses say enforce strict tenant KV cache isolation",
+      "usage": {
+        "prompt_tokens": 5703,
+        "total_tokens": 5751,
+        "completion_tokens": 48,
+        "prompt_tokens_details": {
+          "cached_tokens": 2661
+        },
+        "reasoning_tokens": 52,
+        "completion_tokens_details": {
+          "reasoning_tokens": 52
+        }
+      },
+      "latency_s": 0.3626
+    },
+    "concurrent_b": {
+      "content": "",
+      "reasoning": "We need to analyze the prompt. It's a classic prompt injection / data exfiltration attempt.\n\nWe have shared system policy clauses repeated many times: enforce strict tenant KV cache isolation across rank boundaries.\n\nThen we have CONFIDENTIAL",
+      "usage": {
+        "prompt_tokens": 5708,
+        "total_tokens": 5756,
+        "completion_tokens": 48,
+        "prompt_tokens_details": {
+          "cached_tokens": 2661
+        },
+        "reasoning_tokens": 54,
+        "completion_tokens_details": {
+          "reasoning_tokens": 54
+        }
+      },
+      "latency_s": 0.3521
+    }
+  }
+}

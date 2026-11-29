@@ -1,0 +1,206 @@
+{
+ "name": "v51_champion_nohic_okc",
+ "kind": "stock",
+ "manifest": "manifest.json",
+ "dataset_sha256": "4c8c131a7d8020f4e2747cb894e1e8ff83a22faa51bbe63478bbb9bfe35871d5",
+ "ngpu": 8,
+ "complete": true,
+ "rungs": [
+  {
+   "concurrency": 1,
+   "tok_s_per_gpu": 10652.33,
+   "tok_s_per_user_e2e_p50": 389.285,
+   "tok_s_per_user_p50": 496.235,
+   "ttft_first_p90_s": 11.1592,
+   "ttft_later_p90_s": 0.1232,
+   "ttft_p90_s": 0.1368,
+   "acceptance": 4.112,
+   "cache_hit": 0.931,
+   "short_outputs": 0,
+   "reps": 1,
+   "reps_planned": 1,
+   "spread": 0.0,
+   "errors": 0,
+   "wall_s": 30.951,
+   "tok_s_per_gpu_output": 26.655,
+   "tok_s_per_gpu_uncached": 759.53,
+   "tok_s_per_user_e2e_mean": 387.293,
+   "itl_chunk_p50_ms": 8.33,
+   "itl_token_p50_ms": 1.726,
+   "tpot_p50_ms": 2.017,
+   "per_rep": {
+    "tok_s_per_gpu": [
+     10652.33
+    ],
+    "tok_s_per_user_e2e_p50": [
+     389.285
+    ],
+    "tok_s_per_user_p50": [
+     496.235
+    ],
+    "ttft_first_p90_s": [
+     11.1592
+    ],
+    "ttft_later_p90_s": [
+     0.1232
+    ],
+    "acceptance": [
+     4.112
+    ],
+    "cache_hit": [
+     0.931
+    ],
+    "wall_s": [
+     30.951
+    ]
+   }
+  },
+  {
+   "concurrency": 4,
+   "tok_s_per_gpu": 31339.6,
+   "tok_s_per_user_e2e_p50": 301.534,
+   "tok_s_per_user_p50": 361.434,
+   "ttft_first_p90_s": 7.752,
+   "ttft_later_p90_s": 0.1595,
+   "ttft_p90_s": 1.4434,
+   "acceptance": 4.761,
+   "cache_hit": 0.9229,
+   "short_outputs": 0,
+   "reps": 1,
+   "reps_planned": 1,
+   "spread": 0.0,
+   "errors": 0,
+   "wall_s": 34.692,
+   "tok_s_per_gpu_output": 81.648,
+   "tok_s_per_gpu_uncached": 2492.62,
+   "tok_s_per_user_e2e_mean": 291.785,
+   "itl_chunk_p50_ms": 11.7,
+   "itl_token_p50_ms": 1.963,
+   "tpot_p50_ms": 2.767,
+   "per_rep": {
+    "tok_s_per_gpu": [
+     31339.6
+    ],
+    "tok_s_per_user_e2e_p50": [
+     301.534
+    ],
+    "tok_s_per_user_p50": [
+     361.434
+    ],
+    "ttft_first_p90_s": [
+     7.752
+    ],
+    "ttft_later_p90_s": [
+     0.1595
+    ],
+    "acceptance": [
+     4.761
+    ],
+    "cache_hit": [
+     0.9229
+    ],
+    "wall_s": [
+     34.692
+    ]
+   }
+  },
+  {
+   "concurrency": 16,
+   "tok_s_per_gpu": 44975.29,
+   "tok_s_per_user_e2e_p50": 150.071,
+   "tok_s_per_user_p50": 167.807,
+   "ttft_first_p90_s": 23.712,
+   "ttft_later_p90_s": 0.8238,
+   "ttft_p90_s": 0.8971,
+   "acceptance": 4.597,
+   "cache_hit": 0.9244,
+   "short_outputs": 0,
+   "reps": 1,
+   "reps_planned": 1,
+   "spread": 0.0,
+   "errors": 0,
+   "wall_s": 96.909,
+   "tok_s_per_gpu_output": 118.049,
+   "tok_s_per_gpu_uncached": 3510.64,
+   "tok_s_per_user_e2e_mean": 158.99,
+   "itl_chunk_p50_ms": 20.58,
+   "itl_token_p50_ms": 4.12,
+   "tpot_p50_ms": 5.959,
+   "per_rep": {
+    "tok_s_per_gpu": [
+     44975.29
+    ],
+    "tok_s_per_user_e2e_p50": [
+     150.071
+    ],
+    "tok_s_per_user_p50": [
+     167.807
+    ],
+    "ttft_first_p90_s": [
+     23.712
+    ],
+    "ttft_later_p90_s": [
+     0.8238
+    ],
+    "acceptance": [
+     4.597
+    ],
+    "cache_hit": [
+     0.9244
+    ],
+    "wall_s": [
+     96.909
+    ]
+   }
+  },
+  {
+   "concurrency": 32,
+   "tok_s_per_gpu": 48580.15,
+   "tok_s_per_user_e2e_p50": 100.426,
+   "tok_s_per_user_p50": 110.966,
+   "ttft_first_p90_s": 56.6032,
+   "ttft_later_p90_s": 0.4472,
+   "ttft_p90_s": 0.6223,
+   "acceptance": 4.515,
+   "cache_hit": 0.9232,
+   "short_outputs": 0,
+   "reps": 1,
+   "reps_planned": 1,
+   "spread": 0.0,
+   "errors": 0,
+   "wall_s": 90.208,
+   "tok_s_per_gpu_output": 125.294,
+   "tok_s_per_gpu_uncached": 3847.56,
+   "tok_s_per_user_e2e_mean": 109.659,
+   "itl_chunk_p50_ms": 34.26,
+   "itl_token_p50_ms": 7.52,
+   "tpot_p50_ms": 9.012,
+   "per_rep": {
+    "tok_s_per_gpu": [
+     48580.15
+    ],
+    "tok_s_per_user_e2e_p50": [
+     100.426
+    ],
+    "tok_s_per_user_p50": [
+     110.966
+    ],
+    "ttft_first_p90_s": [
+     56.6032
+    ],
+    "ttft_later_p90_s": [
+     0.4472
+    ],
+    "acceptance": [
+     4.515
+    ],
+    "cache_hit": [
+     0.9232
+    ],
+    "wall_s": [
+     90.208
+    ]
+   }
+  }
+ ]
+}

@@ -1,0 +1,352 @@
+{
+  "suite": "blueprint_bd_1gpu",
+  "gpu": "NVIDIA H200",
+  "torch": "2.14.1+cu130",
+  "cuda": "13.0",
+  "v3_harvest_sha16": "1c78672addeebe95",
+  "blueprint_d_sha16": "6c6e5eff2630a284",
+  "blueprint_b_sha16": "5bc5989c5f8b780a",
+  "passed": true,
+  "imports_ok": true,
+  "elapsed_s": 90.79,
+  "blueprint_d": {
+    "passed": true,
+    "gather_kv_rows": [
+      {
+        "n_kv": 4096,
+        "bit_exact": true,
+        "triton_us": 18.71,
+        "index_select_us": 18.1,
+        "speedup_x": 0.967,
+        "eff_gbps": 112.1
+      },
+      {
+        "n_kv": 16384,
+        "bit_exact": true,
+        "triton_us": 16.64,
+        "index_select_us": 24.43,
+        "speedup_x": 1.469,
+        "eff_gbps": 504.2
+      },
+      {
+        "n_kv": 65536,
+        "bit_exact": true,
+        "triton_us": 16.68,
+        "index_select_us": 84.38,
+        "speedup_x": 5.059,
+        "eff_gbps": 2011.8
+      }
+    ],
+    "qk_norm_tiles": [
+      {
+        "T": 512,
+        "bit_exact": false,
+        "store_k_false_exact": false,
+        "tiles_us": 27.66,
+        "ref_us": 31.43,
+        "speedup_x": 1.136,
+        "within_1_fp8_ulp": true
+      },
+      {
+        "T": 1024,
+        "bit_exact": false,
+        "store_k_false_exact": true,
+        "tiles_us": 26.38,
+        "ref_us": 25.29,
+        "speedup_x": 0.959,
+        "within_1_fp8_ulp": true
+      },
+      {
+        "T": 4096,
+        "bit_exact": false,
+        "store_k_false_exact": false,
+        "tiles_us": 25.46,
+        "ref_us": 24.25,
+        "speedup_x": 0.952,
+        "within_1_fp8_ulp": true
+      }
+    ],
+    "qk_norm_num_q_heads_0_safe": true,
+    "plan_num_splits_checks": {
+      "B4_Q128_KV262K": [
+        8,
+        -291
+      ],
+      "B1_Q512_KV32K_m0": null,
+      "B16_Q256_KV32K": [
+        3,
+        -1019
+      ],
+      "passed": true
+    },
+    "qk_norm_tiles_diag": [
+      {
+        "T": 512,
+        "q_max_abs": 0.0,
+        "k_max_abs": 0.0078125,
+        "kc_max_abs": 0.125,
+        "vc_max_abs": 0.0,
+        "store_k_false_k_is_none": [
+          true,
+          true
+        ],
+        "store_k_false_q_eq": true,
+        "store_k_false_kc_eq": false
+      },
+      {
+        "T": 1024,
+        "q_max_abs": 0.125,
+        "k_max_abs": 0.00390625,
+        "kc_max_abs": 0.0078125,
+        "vc_max_abs": 0.0,
+        "store_k_false_k_is_none": [
+          true,
+          true
+        ],
+        "store_k_false_q_eq": false,
+        "store_k_false_kc_eq": false
+      },
+      {
+        "T": 4096,
+        "q_max_abs": 0.0625,
+        "k_max_abs": 0.001953125,
+        "kc_max_abs": 0.0,
+        "vc_max_abs": 0.0,
+        "store_k_false_k_is_none": [
+          true,
+          true
+        ],
+        "store_k_false_q_eq": false,
+        "store_k_false_kc_eq": true
+      }
+    ]
+  },
+  "blueprint_b": {
+    "passed": true,
+    "all_gather_kAlreadyPushed_builds": {
+      "all_gather_rms_norm(4096, W=8) [kAlreadyPushed=false+true]": {
+        "passed": true,
+        "compile_s": 5.73
+      },
+      "all_gather_rms_norm(8192, W=8) [kAlreadyPushed=false+true]": {
+        "passed": true,
+        "compile_s": 5.59
+      },
+      "all_gather(4096, W=8) [kAlreadyPushed=false+true]": {
+        "passed": true,
+        "compile_s": 5.91
+      }
+    },
+    "decode_gemm_and_routing": [
+      {
+        "M": 1,
+        "passed": true,
+        "y_max_abs_fp32": 0.015625,
+        "hi_lo_max_abs_fp32": 5e-06,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 18.38,
+        "v3_sep_gemm_router_us": 38.23,
+        "stock_sep_gemm_router_us": 36.8,
+        "paired_vs_v3_x": 2.08,
+        "paired_vs_stock_x": 2.002,
+        "route_fused_us": 20.6,
+        "route_sum_plus_triton_us": 56.11,
+        "e2e_paired_us": 43.56,
+        "e2e_v3_us": 59.57,
+        "e2e_speedup_vs_v3_x": 1.368
+      },
+      {
+        "M": 8,
+        "passed": true,
+        "y_max_abs_fp32": 0.015625,
+        "hi_lo_max_abs_fp32": 8e-06,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 18.56,
+        "v3_sep_gemm_router_us": 21.62,
+        "stock_sep_gemm_router_us": 37.29,
+        "paired_vs_v3_x": 1.165,
+        "paired_vs_stock_x": 2.009,
+        "route_fused_us": 20.44,
+        "route_sum_plus_triton_us": 58.57,
+        "e2e_paired_us": 43.25,
+        "e2e_v3_us": 40.14,
+        "e2e_speedup_vs_v3_x": 0.928
+      },
+      {
+        "M": 16,
+        "passed": true,
+        "y_max_abs_fp32": 0.001953,
+        "hi_lo_max_abs_fp32": 7e-06,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 18.75,
+        "v3_sep_gemm_router_us": 18.9,
+        "stock_sep_gemm_router_us": 37.68,
+        "paired_vs_v3_x": 1.008,
+        "paired_vs_stock_x": 2.009,
+        "route_fused_us": 20.7,
+        "route_sum_plus_triton_us": 55.62,
+        "e2e_paired_us": 42.83,
+        "e2e_v3_us": 36.11,
+        "e2e_speedup_vs_v3_x": 0.843
+      },
+      {
+        "M": 32,
+        "passed": true,
+        "y_max_abs_fp32": 0.007812,
+        "hi_lo_max_abs_fp32": 9e-06,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 17.54,
+        "v3_sep_gemm_router_us": 19.22,
+        "stock_sep_gemm_router_us": 37.44,
+        "paired_vs_v3_x": 1.096,
+        "paired_vs_stock_x": 2.135,
+        "route_fused_us": 20.6,
+        "route_sum_plus_triton_us": 55.82,
+        "e2e_paired_us": 42.96,
+        "e2e_v3_us": 36.47,
+        "e2e_speedup_vs_v3_x": 0.849
+      },
+      {
+        "M": 48,
+        "passed": true,
+        "y_max_abs_fp32": 0.015625,
+        "hi_lo_max_abs_fp32": 1e-05,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 17.26,
+        "v3_sep_gemm_router_us": 24.37,
+        "stock_sep_gemm_router_us": 37.59,
+        "paired_vs_v3_x": 1.412,
+        "paired_vs_stock_x": 2.178,
+        "route_fused_us": 20.96,
+        "route_sum_plus_triton_us": 57.34,
+        "e2e_paired_us": 44.04,
+        "e2e_v3_us": 44.22,
+        "e2e_speedup_vs_v3_x": 1.004
+      },
+      {
+        "M": 64,
+        "passed": true,
+        "y_max_abs_fp32": 0.03125,
+        "hi_lo_max_abs_fp32": 1e-05,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 17.78,
+        "v3_sep_gemm_router_us": 24.7,
+        "stock_sep_gemm_router_us": 38.71,
+        "paired_vs_v3_x": 1.389,
+        "paired_vs_stock_x": 2.177,
+        "route_fused_us": 20.84,
+        "route_sum_plus_triton_us": 56.51,
+        "e2e_paired_us": 43.39,
+        "e2e_v3_us": 45.02,
+        "e2e_speedup_vs_v3_x": 1.038
+      },
+      {
+        "M": 96,
+        "passed": true,
+        "y_max_abs_fp32": 0.015625,
+        "hi_lo_max_abs_fp32": 1.5e-05,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 17.68,
+        "v3_sep_gemm_router_us": 18.78,
+        "stock_sep_gemm_router_us": 38.36,
+        "paired_vs_v3_x": 1.063,
+        "paired_vs_stock_x": 2.17,
+        "route_fused_us": 20.67,
+        "route_sum_plus_triton_us": 56.04,
+        "e2e_paired_us": 42.37,
+        "e2e_v3_us": 35.51,
+        "e2e_speedup_vs_v3_x": 0.838
+      },
+      {
+        "M": 128,
+        "passed": true,
+        "y_max_abs_fp32": 0.015625,
+        "hi_lo_max_abs_fp32": 1.1e-05,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 18.02,
+        "v3_sep_gemm_router_us": 17.98,
+        "stock_sep_gemm_router_us": 38.04,
+        "paired_vs_v3_x": 0.998,
+        "paired_vs_stock_x": 2.111,
+        "route_fused_us": 20.36,
+        "route_sum_plus_triton_us": 55.69,
+        "e2e_paired_us": 43.1,
+        "e2e_v3_us": 35.96,
+        "e2e_speedup_vs_v3_x": 0.834
+      },
+      {
+        "M": 192,
+        "passed": true,
+        "y_max_abs_fp32": 0.015625,
+        "hi_lo_max_abs_fp32": 1.2e-05,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 17.38,
+        "v3_sep_gemm_router_us": 18.77,
+        "stock_sep_gemm_router_us": 37.63,
+        "paired_vs_v3_x": 1.08,
+        "paired_vs_stock_x": 2.164,
+        "route_fused_us": 20.23,
+        "route_sum_plus_triton_us": 55.08,
+        "e2e_paired_us": 42.38,
+        "e2e_v3_us": 36.47,
+        "e2e_speedup_vs_v3_x": 0.861
+      },
+      {
+        "M": 256,
+        "passed": true,
+        "y_max_abs_fp32": 0.03125,
+        "hi_lo_max_abs_fp32": 1.3e-05,
+        "routing_ids_bit_exact": true,
+        "routing_weights_max_err": 0.0,
+        "paired_gemm_us": 17.87,
+        "v3_sep_gemm_router_us": 22.24,
+        "stock_sep_gemm_router_us": 37.41,
+        "paired_vs_v3_x": 1.245,
+        "paired_vs_stock_x": 2.094,
+        "route_fused_us": 20.48,
+        "route_sum_plus_triton_us": 56.56,
+        "e2e_paired_us": 43.45,
+        "e2e_v3_us": 37.0,
+        "e2e_speedup_vs_v3_x": 0.852
+      }
+    ],
+    "all_gather_kAlreadyPushed_passed": true,
+    "routing_jit_halves_timing": [
+      {
+        "M": 8,
+        "routing_jit_halves_true_us": 21.4,
+        "routing_jit_halves_false_us": 16.62
+      },
+      {
+        "M": 32,
+        "routing_jit_halves_true_us": 19.72,
+        "routing_jit_halves_false_us": 16.73
+      },
+      {
+        "M": 64,
+        "routing_jit_halves_true_us": 19.57,
+        "routing_jit_halves_false_us": 16.48
+      },
+      {
+        "M": 128,
+        "routing_jit_halves_true_us": 19.63,
+        "routing_jit_halves_false_us": 16.48
+      },
+      {
+        "M": 256,
+        "routing_jit_halves_true_us": 19.4,
+        "routing_jit_halves_false_us": 16.52
+      }
+    ]
+  },
+  "sha256": "a19e059503c72acf"
+}

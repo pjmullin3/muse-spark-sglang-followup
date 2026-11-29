@@ -1,0 +1,13 @@
+central 4.501  at stock's points: c1 6.395x · c4 4.540x · c16 3.465x (as c16 measured) · c32 3.604x (as c32 measured)
+plausible n=32    min 2.822  p10 2.822  median 3.593  p90 4.487  max 4.501
+full      n=1924  min 2.682  p10 3.139  median 4.349  p90 4.760  max 4.918
+  rule          samec=4.501  mincap=2.942  npcap=2.942  lowcap=4.570  eqc=2.942  curve=4.766  flat=4.570
+  interp        linear=4.501  loglog=4.342  logx=4.388  logy=4.457
+  mean_kind     arith=4.501  geo=4.364  harm=4.243  rom=4.196
+  imetric       e2e_p50=4.501  p50=4.514
+  frontier      all=4.501  pareto=4.501  hull=4.501
+  above         own=4.501  extrap=4.501  flat=4.501  zero=4.501
+  below         own=4.501  flat=4.570  extrap=4.766
+  ttft          both=4.501  first=4.524  later=4.501  all=4.428  none=4.524
+  ttft_policy   min=4.501  drop=4.501  keep=4.524  cap1=3.908
+  excluded_own  use=4.501  drop=4.524

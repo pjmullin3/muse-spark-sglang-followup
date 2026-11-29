@@ -1,0 +1,160 @@
+{
+  "all_pass": true,
+  "changed_cuda_files": [
+    "python/sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh",
+    "python/sglang/kernels/jit/csrc/elementwise/activation.cuh",
+    "python/sglang/kernels/jit/csrc/gemm/decode_gemm_sm90.cuh",
+    "python/sglang/kernels/jit/csrc/kimi_k3/comm/ar_fusion.cuh",
+    "python/sglang/kernels/jit/csrc/kvcacheio/staged_load_back.cuh",
+    "python/sglang/kernels/jit/csrc/kvcacheio/staged_write_back.cuh",
+    "python/sglang/kernels/jit/csrc/muse_spark/all_gather.cuh",
+    "python/sglang/kernels/jit/csrc/muse_spark/all_gather_norm_residual.cuh",
+    "python/sglang/kernels/jit/csrc/muse_spark/all_gather_rms_norm.cuh",
+    "python/sglang/kernels/jit/csrc/muse_spark/norm_residual.cuh",
+    "python/sglang/kernels/jit/csrc/muse_spark/routing.cuh",
+    "python/sglang/srt/layers/muse_spark_kernels/csrc/r6_common.cuh",
+    "python/sglang/srt/layers/muse_spark_kernels/csrc/r6_moe.cu",
+    "python/sglang/srt/layers/muse_spark_kernels/csrc/r6_verify.cu",
+    "python/sglang/srt/layers/muse_spark_kernels/csrc/stream_gemm.cu"
+  ],
+  "cuda_triton_gates": {
+    "comm_norm_activation_jit": {
+      "activation_ok": true,
+      "all_gather_norm_residual_compiled": true,
+      "all_gather_rms_norm_compiled": true,
+      "cap_lt_10_C1_on_H200": true,
+      "cluster_M32_H4096": 1,
+      "cluster_M64_H4096": 1,
+      "compile_and_test_s": 0.05,
+      "custom_all_reduce_compiled": true,
+      "fused_norm_residual_ok": true,
+      "pass": true,
+      "sp_collective_compiled": true
+    },
+    "decode_gemm_and_routing": {
+      "compile_and_test_s": 0.16,
+      "has_gp_half_BUG_D10": true,
+      "has_multimem_st_relaxed_sys": true,
+      "paired_rows": {
+        "M256": {
+          "cg_us": 14.797,
+          "pass": true,
+          "router_max_diff": 6e-06,
+          "y_max_diff": 0.00675
+        },
+        "M384": {
+          "cg_us": 19.962,
+          "pass": true,
+          "router_max_diff": 1.2e-05,
+          "y_max_diff": 0.00391
+        },
+        "M512": {
+          "cg_us": 26.4,
+          "pass": true,
+          "router_max_diff": 1.1e-05,
+          "y_max_diff": 0.00733
+        }
+      },
+      "pass": true,
+      "routing_halves_bitexact_ok": true
+    },
+    "hicache_thp_dual_wb": {
+      "alloc_mmap_128m_thp": "131072 kB",
+      "compile_and_test_s": 0.3,
+      "full8L_64K_d2h_gbps": 52.99,
+      "full8L_64K_h2d_gbps": 48.79,
+      "pass": true,
+      "pg1_byte_exact": true,
+      "pg64_byte_exact": true
+    },
+    "r6_verify_moe_stream_gemm": {
+      "SGLANG_MUSE_R6_VERIFY_MICROOPT_default": true,
+      "compile_and_test_s": 56.39,
+      "max_verify_tokens_runtime": 2048,
+      "pass": true,
+      "ptxas": {
+        "MAX_TOKENS_EXT_cu": null,
+        "MAX_TOKENS_cu": null,
+        "moe_main_ptxas": {
+          "_ZN3r6v11moe_main_r3ENS_6ParamsE": {
+            "regs": 96,
+            "spill_ld": 0,
+            "spill_st": 0,
+            "stack_b": 0
+          },
+          "_ZN3r6v8moe_mainILb0ELb0EEEvNS_6ParamsE": {
+            "regs": 96,
+            "spill_ld": 0,
+            "spill_st": 0,
+            "stack_b": 0
+          },
+          "_ZN3r6v8moe_mainILb0ELb1EEEvNS_6ParamsE": {
+            "regs": 96,
+            "spill_ld": 0,
+            "spill_st": 0,
+            "stack_b": 0
+          },
+          "_ZN3r6v8moe_mainILb1ELb1EEEvNS_6ParamsE": {
+            "regs": 96,
+            "spill_ld": 0,
+            "spill_st": 0,
+            "stack_b": 0
+          }
+        },
+        "nvcc_err_tail": [],
+        "nvcc_rc": 0,
+        "regs_96_zero_spills_ok": true
+      },
+      "r6_parity": {
+        "M2048": {
+          "finite": true,
+          "max_abs_diff": 0.007812,
+          "moe_us": 578.61,
+          "pass": true,
+          "speedup": 1.2864,
+          "verify_us": 449.79
+        },
+        "M384": {
+          "finite": true,
+          "max_abs_diff": 0.007812,
+          "moe_us": 350.54,
+          "pass": true,
+          "speedup": 1.4693,
+          "verify_us": 238.58
+        }
+      },
+      "stream_gemm_has_cluster_attr": true,
+      "stream_gemm_max_diff": 0.015625,
+      "stream_gemm_pass": true,
+      "ws_upfront_rows": 16384
+    },
+    "triton_attn_dflash_shard_topp": {
+      "attention_has_b_gt_32": true,
+      "attention_verify_ok": true,
+      "compile_and_test_s": 0.57,
+      "jit_rmsnorm_ok": true,
+      "lattice_tree_warm_ok": true,
+      "onpath_selector_ok": true,
+      "pass": true,
+      "shard_topp_has_stoch_calib": false,
+      "shard_topp_v2_M384_us": 546.32,
+      "shard_topp_v2_fast_ok": true,
+      "slot_prompt_lookup_ok": true
+    }
+  },
+  "gpu": "NVIDIA H200",
+  "phase": "phase12_v5_champion_gate",
+  "python_gate": {
+    "ast_temp_set_env_bugs": [],
+    "import_errors": [],
+    "import_pass": 117,
+    "import_skipped": [],
+    "pass": true,
+    "py_compile_errors": [],
+    "py_compile_pass": 117,
+    "total_py_files": 117
+  },
+  "timestamp_utc": "2026-11-29T11:10:43Z",
+  "total_wall_s": 67.13,
+  "v5_champion_diff_sha16": "98394525381a88c0"
+}

@@ -1,0 +1,48 @@
+=== test_lossless_parity_serving.py | url=http://127.0.0.1:30000 | model=meta-models/Muse-Spark-Open-816B-A42B-NVFP4 | max_model_len=1,048,576 | baseline=YES ===
+
+=== [Suite A] Deterministic Greedy (T=0.0) Multi-Turn + Top-20 Logprob KL ===
+  [PASS] coding_multiturn:0           | exact=False prefix=0.047 pre_kl=0.0 dec_kl=0.009848 top1=0.9844 | ttft=320.31ms
+  [PASS] coding_multiturn:1           | exact=False prefix=0.047 pre_kl=0.0 dec_kl=0.008505 top1=0.9688 | ttft=81.65ms
+  [PASS] coding_multiturn:2           | exact=False prefix=0.492 pre_kl=0.0 dec_kl=0.006113 top1=0.9922 | ttft=86.67ms
+  [PASS] math_reasoning_multiturn:0   | exact=False prefix=0.594 pre_kl=0.0 dec_kl=0.00623 top1=0.9766 | ttft=138.6ms
+  [PASS] math_reasoning_multiturn:1   | exact=False prefix=0.430 pre_kl=0.0 dec_kl=0.004752 top1=0.9922 | ttft=84.4ms
+  [PASS] json_structured_multiturn:0  | exact=False prefix=0.781 pre_kl=0.0 dec_kl=0.008867 top1=0.9844 | ttft=105.94ms
+  [PASS] json_structured_multiturn:1  | exact=False prefix=0.328 pre_kl=0.0 dec_kl=0.011282 top1=0.9453 | ttft=85.96ms
+
+=== [Suite B] Non-Greedy (T=1.0, top_p=0.95) Streaming, Parsers & Branching Subagents ===
+  [PASS] B1 reasoning_stream | sse=30 reas_ch=339 cont_ch=0 leak=False acc_len=6.153846153846154
+  [PASS] B2 tool_call_parser | n_calls=1 names=['run_kernel_check'] json_ok=True finish=length
+  [PASS] B3 branching_subagents (8x concurrent) | errs=0 cached=[33..6267] | root_acc=4.266666666666667 branch_acc=4.739
+
+=== [Suite C] Long-Context Stress (>131K check, server max_model_len=1,048,576) ===
+  [PASS] LongCtx (gt_131k_full) | t0 prompt_tok=195884 ttft=7662.32ms err='' | t1 cached=195885 ttft=845.48ms | exact_vs_base=False
+
+=== [Suite D] Live HTTP Ingress Security Bounds ===
+  [PASS] bool_input_id    | HTTP 400 | {"error":"invalid type: boolean `true`, expected a sequence"}
+  [PASS] neg_input_id     | HTTP 400 | {"error":"input_ids contains token id out of range [0, 202048)"}
+  [PASS] oob_input_id     | HTTP 400 | {"error":"input_ids contains token id out of range [0, 202048)"}
+  [PASS] Post-probe /health HTTP 200
+
+=== [Metrics Snapshot (/metrics)] ===
+  sglang:cache_hit_rate                           : 0.0000 (delta=+0.0000)
+  sglang:full_token_usage                         : 0.0000 (delta=+0.0000)
+  sglang:gen_throughput                           : 68.3879 (delta=+68.3879)
+  sglang:hicache_dropped_tokens_total             : 0.0000 (delta=+0.0000)
+  sglang:hicache_host_total_tokens                : 39062481.0000 (delta=+0.0000)
+  sglang:hicache_host_used_tokens                 : 0.0000 (delta=+0.0000)
+  sglang:kv_evictable_tokens                      : 206644.0000 (delta=+206484.0000)
+  sglang:mamba_evictable_tokens                   : 0.0000 (delta=+0.0000)
+  sglang:num_queue_reqs                           : 0.0000 (delta=+0.0000)
+  sglang:num_retracted_reqs                       : 0.0000 (delta=+0.0000)
+  sglang:num_running_reqs                         : 0.0000 (delta=+0.0000)
+  sglang:pending_prealloc_token_usage             : 0.0000 (delta=+0.0000)
+  sglang:prealloc_full_token_usage                : 0.0000 (delta=+0.0000)
+  sglang:prealloc_swa_token_usage                 : 0.0000 (delta=+0.0000)
+  sglang:spec_accept_length                       : 4.7108 (delta=+4.7108)
+  sglang:spec_accept_rate                         : 0.5301 (delta=+0.5301)
+  sglang:swa_evictable_tokens                     : 14910.0000 (delta=+14750.0000)
+  sglang:swa_token_usage                          : 0.0000 (delta=+0.0000)
+  sglang:token_usage                              : 0.0000 (delta=+0.0000)
+
+=== SERVING PARITY VERDICT: FAIL | greedy=False nongreedy=True longctx=True sec=True retract_delta=0.0 (28.2s, sha16=0d1b5621538080e7) ===
+Wrote JSON -> /data/runs/cut_b1_hic216/serving_parity_cut_b1.json

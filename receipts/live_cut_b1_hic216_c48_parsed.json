@@ -1,0 +1,21 @@
+{
+  "points": [
+    {
+      "path": "/data/runs/cut_b1_hic216/c48/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": null,
+      "invalid_reasons": null,
+      "requests_ok": 425,
+      "requests_err": 0,
+      "requests_warmup_dropped": 531,
+      "error_rate": 0.0,
+      "duration_s": 289.5,
+      "tok_s_per_gpu": 14012.0,
+      "itl_p90_ms": 10.75,
+      "interactivity_p90": 93.02,
+      "ttft_p90_s": 1.197,
+      "mean_isl": 75578.3,
+      "mean_osl": 767.6,
+      "users": 48
+    }
+  ]
+}

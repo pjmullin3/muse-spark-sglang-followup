@@ -1,0 +1,2989 @@
+diff --git a/python/sglang/kernels/ops/memory/small_copy.py b/python/sglang/kernels/ops/memory/small_copy.py
+index 8d896fd32c..40d9e17eed 100644
+--- a/python/sglang/kernels/ops/memory/small_copy.py
++++ b/python/sglang/kernels/ops/memory/small_copy.py
+@@ -21,13 +21,17 @@ def _small_copy_kernel(
+     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+     for i in tl.static_range(len(BIT_WIDTHS)):
+         if field == i:
++            size = sizes[i] // 2 - 1
++            col = cols[i] // 2 - 1
+             src_offset = (
+-                offsets // cols[i] * source_strides[i][0]
+-                + offsets % cols[i] * source_strides[i][1]
++                source_strides[i][0] // 2 - 1
++                + offsets // col * (source_strides[i][1] // 2 - 1)
++                + offsets % col * (source_strides[i][2] // 2 - 1)
+             )
+             dst_offset = (
+-                offsets // cols[i] * dest_strides[i][0]
+-                + offsets % cols[i] * dest_strides[i][1]
++                dest_strides[i][0] // 2 - 1
++                + offsets // col * (dest_strides[i][1] // 2 - 1)
++                + offsets % col * (dest_strides[i][2] // 2 - 1)
+             )
+             src = sources[i]
+             dst = destinations[i]
+@@ -43,8 +47,15 @@ def _small_copy_kernel(
+             elif BIT_WIDTHS[i] == 64:
+                 src = src.to(tl.pointer_type(tl.uint64))
+                 dst = dst.to(tl.pointer_type(tl.uint64))
+-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
+-            tl.store(dst + dst_offset, values, offsets < sizes[i])
++            values = tl.load(src + src_offset, offsets < size, other=0)
++            tl.store(dst + dst_offset, values, offsets < size)
++
++
++def _aligned_base(t, n):
++    b = t if t.data_ptr() % 16 == 0 or not n else t.as_strided((), (), 0)
++    if b.data_ptr() % 16 != 0:
++        return None
++    return (b, 3 if b is t else 2 * t.storage_offset() + 3)
+ 
+ 
+ def try_small_copy(dsts, srcs):
+@@ -66,7 +77,7 @@ def try_small_copy(dsts, srcs):
+     if device.type != "cuda":
+         return False
+     sizes, cols, src_strides, dst_strides, bit_widths = [], [], [], [], []
+-    src_ranges, dst_ranges = [], []
++    src_ranges, dst_ranges, ptrs = [], [], []
+     for dst, src in zip(dsts, srcs):
+         if (
+             dst.dtype not in supported
+@@ -94,10 +105,15 @@ def try_small_copy(dsts, srcs):
+         ss = src.stride() if src.ndim == 2 else (0, src.stride(0))
+         if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
+             return False
++        # Triton specializes tuple ints and pointer alignment; odd codes 2v+3 + 16B bases -> 1 variant.
++        pb = [_aligned_base(src, n), _aligned_base(dst, n)]
++        if None in pb:
++            return False
++        ptrs += [pb[0][0], pb[1][0]]
+         sizes.append(n)
+-        cols.append(c)
+-        src_strides.append(ss)
+-        dst_strides.append(ds)
++        cols.append(2 * c + 3)
++        src_strides.append((pb[0][1], 2 * ss[0] + 3, 2 * ss[1] + 3))
++        dst_strides.append((pb[1][1], 2 * ds[0] + 3, 2 * ds[1] + 3))
+         bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
+         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
+             first = tensor.data_ptr()
+@@ -124,9 +140,9 @@ def try_small_copy(dsts, srcs):
+     largest = max(sizes)
+     if largest:
+         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
+-            tuple(srcs),
+-            tuple(dsts),
+-            tuple(sizes),
++            tuple(ptrs[::2]),
++            tuple(ptrs[1::2]),
++            tuple(2 * x + 3 for x in sizes),
+             tuple(cols),
+             tuple(src_strides),
+             tuple(dst_strides),
+diff --git a/python/sglang/srt/arg_groups/fields/schedule.py b/python/sglang/srt/arg_groups/fields/schedule.py
+index 66cac646b0..d999ddc8de 100644
+--- a/python/sglang/srt/arg_groups/fields/schedule.py
++++ b/python/sglang/srt/arg_groups/fields/schedule.py
+@@ -64,6 +64,38 @@ class Schedule(msgspec.Struct):
+         int,
+         "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to always apply the interval.",
+     ] = 0
++    prefill_decode_interval_max_tokens: A[
++        int,
++        "Start --prefill-decode-interval after a short prefill batch of at most this many new tokens when no chunked request is active and no long prefill (> max_tokens) is waiting in the queue. Not applied in data-parallel attention mode. Set to 0 to start the interval after every prefill batch.",
++    ] = 0
++    prefill_decode_interval_chunk: A[
++        int,
++        "Number of pure decode rounds to interleave after a middle chunk of a long chunked prefill while running_bs >= --prefill-decode-interval-min-bs and queued prefill backlog per active decoder does not exceed 2x --adaptive-chunk-mid-tokens. Protects decode p90 ITL during long prefills. Set to 0 to disable.",
++    ] = 0
++    adaptive_chunk_mid_tokens: A[
++        int,
++        "Runtime-adaptive chunked-prefill cap applied when running_bs >= --adaptive-chunk-mid-bs (smoothly scaling up toward --chunked-prefill-size when queued_tokens / (2 * running_bs) exceeds this cap). Set to 0 to disable adaptive chunk capping.",
++    ] = 0
++    adaptive_chunk_hi_tokens: A[
++        int,
++        "Tighter runtime-adaptive chunked-prefill cap applied when running_bs >= --adaptive-chunk-hi-bs while queued prefill backlog per active decoder is within interactive bounds. Defaults to --adaptive-chunk-mid-tokens when 0.",
++    ] = 0
++    adaptive_chunk_mid_bs: A[
++        int,
++        "Minimum active decode batch size at which --adaptive-chunk-mid-tokens engages.",
++    ] = 2
++    adaptive_chunk_hi_bs: A[
++        int,
++        "Minimum active decode batch size at which --adaptive-chunk-hi-tokens engages.",
++    ] = 16
++    hicache_max_load_tokens_per_batch: A[
++        int,
++        "Soft per-extend-batch cap on L2 HiCache host-hit load tokens once at least one request is admitted and running_bs >= 8, preventing serialized multi-GB PCIe H2D stalls from spiking decode ITL. Set to 0 to disable.",
++    ] = 0
++    shortest_prefill_age_sec: A[
++        float,
++        "Wait-time aging constant (seconds) for --schedule-policy shortest-prefill-first: effective work is uncached / (1 + wait_sec / age_sec). Prevents long-prompt starvation under continuous short-turn arrivals. Set to 0.0 for pure unaged SPF.",
++    ] = 0.0
+     enable_dynamic_chunking: A[
+         bool,
+         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 899a40f632..a36a90cf9a 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -201,6 +201,7 @@ from sglang.srt.utils import (
+ )
+ from sglang.srt.utils.auth import AuthLevel, app_has_admin_force_endpoints, auth_level
+ from sglang.srt.utils.json_response import (
++    CumulativeStreamEncoder,
+     SGLangORJSONResponse,
+     dumps_json,
+     model_json_response,
+@@ -525,6 +526,7 @@ app.include_router(v1_loads_router)
+ from sglang.srt.arg_groups.serving_hook import ssl_verify_of
+ from sglang.srt.entrypoints.elastic_ep import router as elastic_ep_router
+ from sglang.srt.runtime_context import (
++    get_device,
+     get_disagg,
+     get_exec,
+     get_lora,
+@@ -532,6 +534,7 @@ from sglang.srt.runtime_context import (
+     get_observability,
+     get_parallel,
+     get_serving,
++    get_spec,
+     publish,
+ )
+ 
+@@ -934,9 +937,16 @@ async def generate_request(obj: GenerateReqInput, request: Request):
+     """Handle a generate request."""
+     # Starlette caches the parsed body, so this is the schema check, not a
+     # second decode.
+-    contract_error = generate_contract_error(await request.json())
++    model_config = getattr(_global_state.tokenizer_manager, "model_config", None)
++    contract_error = generate_contract_error(
++        await request.json(),
++        vocab_size=getattr(model_config, "vocab_size", None),
++    )
+     if contract_error is not None:
+         return ORJSONResponse(status_code=400, content={"error": contract_error})
++    # Streaming responses hold `request` until completion; drop Starlette's
++    # cached parsed JSON so large prompt lists do not stay live in GC.
++    request.__dict__.pop("_json", None)
+     return await serve_generate_request(obj, request)
+ 
+ 
+@@ -949,11 +959,12 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
+     if obj.stream:
+ 
+         async def stream_results() -> AsyncIterator[bytes]:
++            encoder = CumulativeStreamEncoder()
+             try:
+                 async for out in _global_state.tokenizer_manager.generate_request(
+                     obj, request
+                 ):
+-                    yield b"data: " + dumps_json(out) + b"\n\n"
++                    yield b"data: " + encoder.dumps(out) + b"\n\n"
+             except ValueError as e:
+                 # A client disconnect also surfaces here. It's a client-side
+                 # cancellation, not a server error or bad input -- log it and
+@@ -2357,6 +2368,70 @@ async def _send_disaggregation_warmup_requests(
+         )
+ 
+ 
++def _warm_verify_riders(url, headers, ssl_verify, num_requests):
++    from sglang.srt.runtime_context import get_schedule
++
++    sched = get_schedule()
++    max_running = sched.max_running_requests
++    if max_running is not None and max_running < 2:
++        return
++    effective_cap = max_running
++    if effective_cap is not None:
++        from sglang.srt.managers.min_free_slots_delayer import resolve_min_free_slots
++        min_free = resolve_min_free_slots(sched.min_free_slots_delay, effective_cap)
++        if min_free is not None:
++            effective_cap = max(1, effective_cap - min_free + 1)
++    n_greedy = min(num_requests, effective_cap) if effective_cap is not None else num_requests
++    po = partial(requests.post, headers=headers, verify=ssl_verify, timeout=60)
++
++    def _run_warmup_batch(count, rid_prefix, id_base, token_fill, sampling_params):
++        rids, responses = [], []
++        try:
++            for i in range(count):
++                rid = f"{rid_prefix}-{uuid.uuid4().hex}"
++                rids.append(rid)
++                resp = po(
++                    url + "/generate",
++                    stream=True,
++                    json={
++                        "rid": rid,
++                        "stream": True,
++                        "input_ids": [id_base + i] + [token_fill] * (299 + i % 2),
++                        "sampling_params": sampling_params,
++                    },
++                )
++                responses.append(resp)
++                next(line for line in resp.iter_lines() if line.startswith(b"data:"))
++        except Exception:
++            logger.warning("Verify-rider warmup stopped early", exc_info=True)
++        finally:
++            for rid in rids:
++                try:
++                    po(url + "/abort_request", json={"rid": rid})
++                except requests.exceptions.RequestException:
++                    logger.warning("Verify-rider warmup could not abort %s", rid)
++            for resp in responses:
++                try:
++                    resp.close()
++                except Exception:
++                    pass
++
++    # Warm greedy verify riders first, then abort/close before stochastic warmup
++    # so combined concurrency never exceeds --max-running-requests.
++    _run_warmup_batch(
++        n_greedy,
++        "warmup-riders",
++        100,
++        7,
++        {"temperature": 0, "max_new_tokens": 512, "ignore_eos": True},
++    )
++    _run_warmup_batch(
++        min(2, n_greedy),
++        "warmup-riders-stoch",
++        200,
++        9,
++        {"temperature": 1.0, "top_p": 0.95, "max_new_tokens": 64, "ignore_eos": True},
++    )
+ def _execute_server_warmup(server_args: ServerArgs):
+     headers = {}
+     url = server_args.url()
+@@ -2499,6 +2574,9 @@ def _execute_server_warmup(server_args: ServerArgs):
+                 verify=ssl_verify,
+             )
+             assert res.status_code == 200, f"{res.text}"
++            worker_id = getattr(_global_state.tokenizer_manager, "worker_id", 0)
++            if str(get_spec().speculative_algorithm).upper() == "DFLASH" and worker_id in (0, None):
++                _warm_verify_riders(url, headers, ssl_verify, 24)
+             _global_state.tokenizer_manager.server_status = ServerStatus.Up
+ 
+         else:
+@@ -2545,7 +2623,7 @@ def _multi_tokenizer_warmup_kwargs(server_args: ServerArgs, worker_id: int):
+     return dict(
+         server_args=server_args,
+         post_warmup_callback=_tokenizer_worker_gc_callback(
+-            worker_id, server_args.gc_threshold
++            worker_id, get_device().gc_threshold
+         ),
+     )
+ 
+@@ -2789,6 +2867,22 @@ def _run_granian_server(
+     target = (
+         app if tokenizer_worker_num == 1 else envs.SGLANG_HTTP_SERVER_APP_PATH.get()
+     )
++    stream_window_size = min(
++        4 * 1024 * 1024, max(65535, http2_initial_connection_window_size)
++    )
++    try:
++        http2_settings = HTTP2Settings(
++            adaptive_window=True,
++            initial_connection_window_size=http2_initial_connection_window_size,
++            initial_stream_window_size=stream_window_size,
++            max_concurrent_streams=http2_max_concurrent_streams,
++        )
++    except TypeError:
++        http2_settings = HTTP2Settings(
++            initial_connection_window_size=http2_initial_connection_window_size,
++            max_concurrent_streams=http2_max_concurrent_streams,
++        )
++
+     granian_kwargs = dict(
+         target=target,
+         address=host,
+@@ -2796,10 +2890,7 @@ def _run_granian_server(
+         interface=Interfaces.ASGI,
+         http=HTTPModes.auto,
+         http1_settings=_granian_http1_settings(),
+-        http2_settings=HTTP2Settings(
+-            initial_connection_window_size=http2_initial_connection_window_size,
+-            max_concurrent_streams=http2_max_concurrent_streams,
+-        ),
++        http2_settings=http2_settings,
+         log_level=log_level,
+         ssl_cert=ssl_certfile,
+         ssl_key=ssl_keyfile,
+diff --git a/python/sglang/srt/entrypoints/openai/parallel_prompt_encode.py b/python/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
+index de79c38704..fcbfeadbe1 100644
+--- a/python/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
++++ b/python/sglang/srt/entrypoints/openai/parallel_prompt_encode.py
+@@ -34,6 +34,7 @@ like the system prompt, the tool list and earlier turns, is encoded once.
+ Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
+ """
+ 
++import bisect
+ import json
+ import logging
+ import os
+@@ -41,8 +42,11 @@ import re
+ import threading
+ import time
+ import weakref
++from array import array
+ from collections import OrderedDict
++from concurrent.futures import ThreadPoolExecutor
+ from itertools import chain
++from typing import Any, Dict, List, NamedTuple, Optional
+ 
+ from sglang.srt.environ import envs
+ 
+@@ -77,11 +81,18 @@ _ID_PRESERVING_POST_PROCESSORS = {
+     "RobertaProcessing",
+ }
+ 
+-# Pre-token regex for which the intra-gap cut points below were verified.
++# Pre-token regexes for which the intra-gap cut points below were verified.
+ _INTRA_SPLIT_REGEX = (
+     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
+     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+ )
++_O200K_SPLIT_REGEX = (
++    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
++    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
++    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
++    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
++    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
++)
+ # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
+ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
+ 
+@@ -91,6 +102,88 @@ _segment_encoders = weakref.WeakKeyDictionary()
+ # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
+ _parallel_pid = os.getpid()
+ _parallel_ok = None
++# Thread runs per prompt if TOKENIZERS_PARALLELISM is off; encode_batch drops the GIL.
++_ENCODE_RUNS = 8
++_thread_pool = None
++_thread_pool_pid = None
++_thread_pool_lock = threading.Lock()
++_thread_slot = threading.Lock()
++_fork_init_lock = threading.Lock()
++
++
++def _reset_after_fork():
++    global _parallel_ok, _parallel_pid, _thread_pool, _thread_pool_pid, _thread_pool_lock, _thread_slot, _fork_init_lock
++    _parallel_pid = os.getpid()
++    _parallel_ok = None
++    _thread_pool = None
++    _thread_pool_pid = None
++    _thread_pool_lock = threading.Lock()
++    _thread_slot = threading.Lock()
++    _fork_init_lock = threading.Lock()
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_reset_after_fork)
++
++
++def _rayon_enabled() -> bool:
++    value = os.environ.get("TOKENIZERS_PARALLELISM")
++    return value is None or value.lower() not in (
++        "",
++        "off",
++        "false",
++        "f",
++        "no",
++        "n",
++        "0",
++    )
++
++
++def _get_encode_pool() -> ThreadPoolExecutor:
++    global _thread_pool, _thread_pool_pid
++    pid = os.getpid()
++    with _thread_pool_lock:
++        if _thread_pool is None or _thread_pool_pid != pid:
++            _thread_pool = ThreadPoolExecutor(
++                max_workers=_ENCODE_RUNS, thread_name_prefix="prompt-encode"
++            )
++            _thread_pool_pid = pid
++        return _thread_pool
++
++
++def _encode_chunks(backend, chunks):
++    """Encode chunks via rayon or a Python thread pool when rayon is disabled."""
++    workers = min(_ENCODE_RUNS, os.cpu_count() or 1, len(chunks))
++    if (
++        workers < 2
++        or (_rayon_enabled() and _parallel_ok is not False)
++        or sum(map(len, chunks)) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
++    ):
++        return backend.encode_batch(chunks, add_special_tokens=False)
++    pool = _get_encode_pool()
++    step = -(-len(chunks) // workers)
++    groups = [chunks[i : i + step] for i in range(0, len(chunks), step)]
++    return list(
++        chain.from_iterable(
++            pool.map(
++                lambda group: backend.encode_batch(group, add_special_tokens=False),
++                groups,
++            )
++        )
++    )
++
++
++def _encode_in_threads(tokenizer, text, encode_kwargs, backend, split_args):
++    chunks = split_prompt(text, *split_args)
++    if len(chunks) < 2:
++        return tokenizer.encode(text, **encode_kwargs)
++    pool = _get_encode_pool()
++    step = -(-len(chunks) // min(_ENCODE_RUNS, os.cpu_count() or 1))
++    runs = [chunks[i : i + step] for i in range(0, len(chunks), step)]
++    batches = pool.map(
++        lambda run: backend.encode_batch(run, add_special_tokens=False), runs
++    )
++    return [i for encodings in batches for e in encodings for i in e.ids]
+ 
+ 
+ def _pre_tokenizer_safe(cfg):
+@@ -136,7 +229,8 @@ def _intra_cut_safe(cfg):
+     return (
+         cfg.get("normalizer") is None
+         and split.get("type") == "Split"
+-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
++        and split.get("pattern")
++        in ({"Regex": _INTRA_SPLIT_REGEX}, {"Regex": _O200K_SPLIT_REGEX})
+         and split.get("behavior") == "Isolated"
+         and not split.get("invert")
+         and bl.get("type") == "ByteLevel"
+@@ -147,13 +241,30 @@ def _intra_cut_safe(cfg):
+     )
+ 
+ 
++def _trie_regex(node):
++    alts = [re.escape(ch) + _trie_regex(child) for ch, child in node.items() if ch]
++    body = alts[0] if len(alts) == 1 else "(?:" + "|".join(alts) + ")"
++    if "" not in node:
++        return body
++    return "(?:" + body + ")?" if alts else ""
++
++
+ def _alternation(tokens):
+     if not tokens:
+         return None
+-    # Longest first: Python's leftmost-first alternation then equals the
+-    # backend's leftmost-longest added-token match.
+-    alts = sorted(set(tokens), key=len, reverse=True)
+-    return re.compile("|".join(re.escape(t) for t in alts))
++    trie = {}
++    for token in tokens:
++        node = trie
++        for ch in token:
++            node = node.setdefault(ch, {})
++        node[""] = {}
++    try:
++        return re.compile(_trie_regex(trie))
++    except RecursionError:
++        # Longest first: Python's leftmost-first alternation then equals the
++        # backend's leftmost-longest added-token match.
++        alts = sorted(set(tokens), key=len, reverse=True)
++        return re.compile("|".join(re.escape(t) for t in alts))
+ 
+ 
+ def _build_plan(tokenizer):
+@@ -200,6 +311,8 @@ def _build_plan(tokenizer):
+     if pattern is None and npattern is None and intra is None:
+         return None
+     pp = backend.post_processor
++    if pp is not None and not hasattr(pp, "num_special_tokens_to_add"):
++        return None
+     specials_added = pp.num_special_tokens_to_add(False) if pp is not None else 0
+     return backend, specials_added, pattern, npattern, intra
+ 
+@@ -258,15 +371,17 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
+ 
+ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
+-    global _parallel_ok, _parallel_pid
++    global _parallel_ok, _parallel_pid, _thread_pool, _thread_slot
+     pid = os.getpid()
+     if pid != _parallel_pid:
+-        _parallel_pid = pid
+-        _parallel_ok = None
++        with _fork_init_lock:
++            if pid != _parallel_pid:
++                _parallel_pid = pid
++                _parallel_ok = None
++                _thread_pool, _thread_slot = None, threading.Lock()
+     encode_kwargs = encode_kwargs or {}
+     if (
+-        _parallel_ok is False
+-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
++        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+         or not isinstance(text, str)
+         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+         or set(encode_kwargs) - {"add_special_tokens"}
+@@ -284,6 +399,10 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+         or backend.encode_special_tokens
+     ):
+         return tokenizer.encode(text, **encode_kwargs)
++    if not _rayon_enabled() or _parallel_ok is False:
++        return _encode_in_threads(
++            tokenizer, text, encode_kwargs, backend, (pattern, npattern, intra)
++        )
+     chunks = split_prompt(text, pattern, npattern, intra)
+     if len(chunks) < 2:
+         return tokenizer.encode(text, **encode_kwargs)
+@@ -334,8 +453,11 @@ class _SegmentEncoder:
+         self.max_cut_len = max(map(len, self.raw_ids), default=0)
+         self.cuts = {}
+         self.lock = threading.Lock()
++        # text -> array("i") of its ids, least recently used first.
+         self.cache = OrderedDict()
+         self.cached_tokens = 0
++        self.cache_max_tokens = envs.SGLANG_PROMPT_SEGMENT_CACHE_TOKENS.get()
++        self.cache_max_entry_tokens = self.cache_max_tokens // 8
+ 
+     def cut_id(self, segment):
+         token_id = self.raw_ids.get(segment)
+@@ -393,24 +515,26 @@ class _SegmentEncoder:
+             )
+             chunks.extend(pieces)
+             counts.append(len(pieces))
+-        encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
++        encodings = _encode_chunks(self.backend, chunks)
+         encoded, start = {}, 0
+         for text, count in zip(texts, counts):
+-            encoded[text] = tuple(
+-                chain.from_iterable(e.ids for e in encodings[start : start + count])
++            encoded[text] = array(
++                "i",
++                chain.from_iterable(e.ids for e in encodings[start : start + count]),
+             )
+             start += count
+ 
+-        with self.lock:
+-            for text, ids in encoded.items():
+-                if (
+-                    text not in self.cache
+-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+-                ):
+-                    self.cache[text] = ids
+-                    self.cached_tokens += len(ids)
+-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
+-                self.cached_tokens -= len(self.cache.popitem(last=False)[1])
++        if self.cache_max_tokens > 0:
++            with self.lock:
++                for text, ids in encoded.items():
++                    if (
++                        text not in self.cache
++                        and len(ids) <= self.cache_max_entry_tokens
++                    ):
++                        self.cache[text] = ids
++                        self.cached_tokens += len(ids)
++                while self.cached_tokens > self.cache_max_tokens:
++                    self.cached_tokens -= len(self.cache.popitem(last=False)[1])
+         return encoded
+ 
+ 
+@@ -427,6 +551,16 @@ def _segment_encoder_for(tokenizer):
+     return encoder
+ 
+ 
++def prepare_prompt_encoder(tokenizer):
++    """Build the tokenizer split/cache plan ahead of the first request."""
++    if tokenizer is None or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get():
++        return
++    try:
++        _segment_encoder_for(tokenizer)
++    except Exception:
++        logger.debug("parallel_prompt_encode: plan not built", exc_info=True)
++
++
+ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
+     """Drop-in for ``parallel_prompt_encode(tokenizer, "".join(segments),
+     encode_kwargs)``."""
+@@ -445,3 +579,168 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
+     ):
+         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
+     return encoder.encode(segments)
++
++
++def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
++    """Encode a rendered prompt with added-token segment caching and parallel BPE."""
++    plan = None
++    if (
++        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
++        and envs.SGLANG_PROMPT_SEGMENT_CACHE_TOKENS.get() > 0
++        and isinstance(text, str)
++        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
++    ):
++        plan = _plan_for(tokenizer)
++    if plan is None or (plan[2] is None and plan[3] is None):
++        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
++    segments, pos = [], 0
++    for start, end in _added_spans(text, plan[2], plan[3]):
++        segments.append(text[pos:start])
++        segments.append(text[start:end])
++        pos = end
++    segments.append(text[pos:])
++    return encode_prompt_segments(tokenizer, segments, encode_kwargs)
++
++
++def common_prefix_len(a: str, b: str) -> int:
++    """len(os.path.commonprefix([a, b])), comparing doubling blocks."""
++    n = min(len(a), len(b))
++    if a.startswith(b) or b.startswith(a):
++        return n
++    lo, step = 0, 4096
++    while lo < n:
++        hi = min(lo + step, n)
++        if a[lo:hi] != b[lo:hi]:
++            while hi - lo > 1:
++                mid = (lo + hi) // 2
++                if a[lo:mid] == b[lo:mid]:
++                    lo = mid
++                else:
++                    hi = mid
++            return lo
++        lo, step = hi, step * 2
++    return n
++
++
++def trie_regex(words: List[str]) -> str:
++    """Trie regex matching any of ``words``, none a prefix of another."""
++    trie: dict = {}
++    for word in words:
++        node = trie
++        for ch in word:
++            node = node.setdefault(ch, {})
++
++    def emit(node):
++        alts = [re.escape(ch) + emit(child) for ch, child in node.items()]
++        if len(alts) < 2:
++            return alts[0] if alts else ""
++        return "(?:" + "|".join(alts) + ")"
++
++    return emit(trie)
++
++
++class _Entry(NamedTuple):
++    text: str
++    ids: array  # Full token ids for text.
++    ends_char: array  # Character indices just past each added token.
++    ends_tok: array  # Token indices just past each added token.
++
++
++_EMPTY = _Entry("", array("q"), array("i"), array("i"))
++
++
++class PrefixEncodeCache:
++    """Encodes from the last added token shared with a recent prompt (none nested)."""
++
++    capacity = 128
++    max_tokens = 1 << 24
++    min_chars = 4096
++
++    def __init__(self, tokenizer: Any, encode_kwargs: Dict[str, Any]):
++        self.tokenizer = tokenizer
++        self.encode_kwargs = encode_kwargs
++        self._entries: OrderedDict[int, _Entry] = OrderedDict()
++        self._tokens = 0
++        self._lock = threading.Lock()
++        reason = self._check_tokenizer()
++        self.enabled = reason is None
++        if not self.enabled:
++            logger.info("Incremental chat prompt encoding is off: %s", reason)
++
++    def _encode(self, text):
++        return encode_rendered_prompt(self.tokenizer, text, self.encode_kwargs)
++
++    def _check_tokenizer(self) -> Optional[str]:
++        plan = _plan_for(self.tokenizer)
++        if plan is None:
++            return "not a stock HF fast tokenizer"
++        backend = plan[0]
++        if backend.normalizer is not None:
++            return "a normalizer"
++        if getattr(backend.model, "dropout", None):
++            return "BPE dropout"
++        added = dict(sorted(backend.get_added_tokens_decoder().items()))
++        if not added:
++            return "no added tokens"
++        toks = added.values()
++        if any(t.normalized for t in toks):
++            return "a normalized added token"
++        contents = [t.content for t in toks]
++        ordered = sorted(contents)
++        source = trie_regex(contents)
++        lookahead = re.compile(f"(?={source})")
++        if (
++            not ordered[0]
++            or any(b.startswith(a) for a, b in zip(ordered, ordered[1:]))
++            or any(len(lookahead.findall(c)) != 1 for c in contents)
++        ):
++            return "an added token is a substring of another"
++        if self._encode(""):
++            return 'encode("") yields tokens'
++        self._pattern = re.compile(source)
++        self._added_ids = frozenset(added)
++        return None
++
++    def encode(self, text: str, encode_kwargs: Dict[str, Any]) -> array:
++        """``tokenizer.encode(text, **encode_kwargs)``, reusing a cached prefix."""
++        if not (
++            self.enabled
++            and encode_kwargs == self.encode_kwargs
++            and len(text) >= self.min_chars
++        ):
++            return array(
++                "q", parallel_prompt_encode(self.tokenizer, text, encode_kwargs)
++            )
++        best, best_len = _EMPTY, 0
++        with self._lock:
++            for entry in reversed(self._entries.values()):
++                et = entry.text
++                if (
++                    best_len < min(len(et), len(text))
++                    and et[best_len] == text[best_len]
++                ):
++                    n = common_prefix_len(et, text)
++                    if n > best_len:
++                        best, best_len = entry, n
++        k = bisect.bisect_right(best.ends_char, best_len)
++        b, j = (best.ends_char[k - 1], best.ends_tok[k - 1]) if k else (0, 0)
++        suffix_ids = self._encode(text[b:])
++        entry = _Entry(text, best.ids[:j], best.ends_char[:k], best.ends_tok[:k])
++        entry.ids.extend(suffix_ids)
++        ids = entry.ids[:]
++        entry.ends_char.extend(m.end() for m in self._pattern.finditer(text, b))
++        added = self._added_ids
++        entry.ends_tok.extend(j + i + 1 for i, t in enumerate(suffix_ids) if t in added)
++        if len(entry.ends_char) != len(entry.ends_tok):
++            return ids
++        with self._lock:
++            if k and id(best) in self._entries:
++                if k == len(best.ends_char):
++                    self._tokens -= len(self._entries.pop(id(best)).ids)
++                else:
++                    self._entries.move_to_end(id(best))
++            self._entries[id(entry)] = entry
++            self._tokens += len(entry.ids)
++            while len(self._entries) > self.capacity or self._tokens > self.max_tokens:
++                self._tokens -= len(self._entries.popitem(last=False)[1].ids)
++        return ids
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 6476d52fa6..751ad1241e 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -45,7 +45,6 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
+     TypeError,
+ ) + _MISTRAL_COMMON_ERRORS
+ from fastapi.responses import ORJSONResponse, StreamingResponse
+-from jsonschema import Draft202012Validator, SchemaError
+ 
+ from sglang.srt.entrypoints.openai import (
+     chat_encoding,
+@@ -53,8 +52,11 @@ from sglang.srt.entrypoints.openai import (
+     encoding_dsv32,
+ )
+ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
++    PrefixEncodeCache,
+     encode_prompt_segments,
++    encode_rendered_prompt,
+     parallel_prompt_encode,
++    prepare_prompt_encoder,
+ )
+ from sglang.srt.entrypoints.openai.protocol import (
+     ChatCompletionMessageContentTextPart,
+@@ -105,6 +107,7 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
+ from sglang.srt.function_call.json_array_parser import JsonArrayParser
+ from sglang.srt.function_call.utils import (
+     get_json_schema_constraint,
++    json_schema_error,
+     normalize_json_schema_types,
+     strip_structural_tag_excludes,
+ )
+@@ -471,6 +474,18 @@ class OpenAIServingChat(OpenAIServingBase):
+         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
+             OrderedDict()
+         )
++        self._prompt_encode_cache: Optional[PrefixEncodeCache] = None
++        if (
++            envs.SGLANG_ENABLE_CHAT_INCREMENTAL_ENCODE.get()
++            and not self._prompt_text_round_trip_is_lossy
++            and get_serving().tokenizer_backend == "huggingface"
++        ):
++            auto_specials = self._tokenizer_auto_adds_specials
++            self._prompt_encode_cache = PrefixEncodeCache(
++                self.tokenizer_manager.tokenizer,
++                {"add_special_tokens": False} if auto_specials else {},
++            )
++        prepare_prompt_encoder(self.tokenizer_manager.tokenizer)
+ 
+     def _probe_prompt_text_round_trip(self) -> bool:
+         """Does rendering the chat template to text and re-encoding lose anything?
+@@ -572,7 +587,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         encoded = self.tokenizer_manager.tokenizer.encode(assistant_prefix)
+         if encoded and encoded[0] == self.tokenizer_manager.tokenizer.bos_token_id:
+             encoded = encoded[1:]
+-        return prompt_ids + encoded
++        return [*prompt_ids, *encoded]
+ 
+     def _resolve_inline_system_support(self) -> bool:
+         if self.chat_encoding_spec is not None:
+@@ -738,7 +753,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         """
+         if self._encoding_adapter is not None:
+             return self._encoding_adapter.encode_messages(
+-                messages=messages,
++                messages=copy.deepcopy(messages),
+                 request=request,
+                 tools=tools,
+                 thinking=thinking_mode == ThinkingMode.THINKING,
+@@ -746,7 +761,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+         if self.chat_encoding_spec == "kimi_k3":
+             messages, image_count, assistant_prefix = self._prepare_kimi_k3_messages(
+-                messages, request
++                copy.deepcopy(messages), request
+             )
+             template_kwargs = dict(request.chat_template_kwargs or {})
+             template_kwargs.pop("tokenize", None)
+@@ -1168,14 +1183,17 @@ class OpenAIServingChat(OpenAIServingBase):
+                 # guards against hand-crafted cyclic schemas so the request gets
+                 # a 400 instead of crashing into a 500.
+                 normalize_json_schema_types(tool.function.parameters)
+-                Draft202012Validator.check_schema(tool.function.parameters)
+-            except SchemaError as e:
+-                return f"Tool {i} function has invalid 'parameters' schema: {str(e)}"
++                schema_error = json_schema_error(tool.function.parameters)
+             except RecursionError:
+                 return (
+                     f"Tool {i} function 'parameters' schema is too deeply nested "
+                     "or contains a cycle."
+                 )
++            if schema_error is not None:
++                return (
++                    f"Tool {i} function has invalid 'parameters' schema: "
++                    f"{schema_error}"
++                )
+ 
+         max_output_tokens = request.max_completion_tokens or request.max_tokens
+         server_context_length = get_model().context_length
+@@ -1244,6 +1262,10 @@ class OpenAIServingChat(OpenAIServingBase):
+             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
+             and not prefers_prompt_ids
+         ):
++            if processed_messages.prompt is None:
++                return "text", self.tokenizer_manager.tokenizer.decode(
++                    processed_messages.prompt_ids
++                )
+             return "text", processed_messages.prompt
+         if isinstance(processed_messages.prompt_ids, str):
+             return "text", processed_messages.prompt_ids
+@@ -1265,7 +1287,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             and self.template_manager.chat_template_name is None
+             and not self._prompt_text_round_trip_is_lossy
+             and not self._tokenizer_auto_adds_specials
+-            and isinstance(processed_messages.prompt_ids, list)
++            and not isinstance(processed_messages.prompt_ids, str)
+             and bool(processed_messages.prompt_ids)
+             and not processed_messages.image_data
+             and not processed_messages.video_data
+@@ -2044,7 +2066,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+ 
+         prompt_ids = self._encode_messages(
+-            copy.deepcopy(messages),
++            messages,
+             request,
+             thinking_mode,
+             tools=tools,
+@@ -2130,7 +2152,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                 messages = self._canonicalize_tool_message_order(
+                     messages, sort_text_runs=self.is_minimax_m3
+                 )
+-            for msg_dict in copy.deepcopy(messages):
++            for msg_dict in messages:
+                 if msg_dict.get("content") is None:
+                     msg_dict["content"] = ""
+ 
+@@ -2194,9 +2216,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                 if self._tokenizer_auto_adds_specials or add_special_tokens
+                 else {}
+             )
++            text_only = not (image_data or video_data or audio_data or modalities)
+             try:
+                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                     openai_compatible_messages,
++                    text_only=text_only,
+                     tools=tools,
+                     template_kwargs=extra_template_kwargs,
+                     encode_kwargs=encode_kwargs,
+@@ -2214,6 +2238,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                 try:
+                     prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                         openai_compatible_messages,
++                        text_only=text_only,
+                         tools=tools,
+                         template_kwargs=extra_template_kwargs,
+                         encode_kwargs=encode_kwargs,
+@@ -2237,7 +2262,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             if is_multimodal:
+                 prompt = (
+                     decoded_prompt
+-                    if decoded_prompt is not None
++                    if decoded_prompt is not None or text_only
+                     else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+                 )
+ 
+@@ -2265,9 +2290,11 @@ class OpenAIServingChat(OpenAIServingBase):
+         encode_kwargs: Dict[str, Any],
+         use_cache: bool,
+         add_generation_prompt: bool = True,
++        text_only: bool = False,
+     ) -> tuple[List[int], Optional[str]]:
+         cache_key = None
+-        if use_cache:
++        # Not for text-only prompts, whose ids PrefixEncodeCache reuses across turns.
++        if use_cache and not text_only:
+             try:
+                 # Key order is part of the key: templates render dicts in their given order.
+                 cache_key = orjson.dumps(
+@@ -2328,9 +2355,14 @@ class OpenAIServingChat(OpenAIServingBase):
+                     return_dict=False,
+                     **template_kwargs,
+                 )
+-                prompt_ids = parallel_prompt_encode(
+-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+-                )
++                if text_only and self._prompt_encode_cache is not None:
++                    prompt_ids = self._prompt_encode_cache.encode(
++                        rendered_prompt, encode_kwargs
++                    )
++                else:
++                    prompt_ids = encode_rendered_prompt(
++                        self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
++                    )
+         decoded_prompt = (
+             self.tokenizer_manager.tokenizer.decode(prompt_ids)
+             if cache_key is not None
+diff --git a/python/sglang/srt/function_call/utils.py b/python/sglang/srt/function_call/utils.py
+index 7e900d7fec..90afbd8a42 100644
+--- a/python/sglang/srt/function_call/utils.py
++++ b/python/sglang/srt/function_call/utils.py
+@@ -1,4 +1,6 @@
+ import ast
++import functools
++import json
+ import threading
+ import warnings
+ from json import JSONDecodeError, JSONDecoder
+@@ -7,6 +9,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+ 
+ import orjson
+ import partial_json_parser
++from jsonschema import Draft202012Validator, SchemaError
+ from partial_json_parser.core.options import Allow
+ 
+ from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+@@ -110,6 +113,37 @@ def _normalize_type_list(raw_items: List[Any]) -> List[Any]:
+     return normalized_items
+ 
+ 
++def json_schema_error(schema: Any) -> Optional[str]:
++    """Return the ``SchemaError`` message from ``Draft202012Validator.check_schema``,
++    or ``None`` if valid.
++
++    Memoizes plain JSON-round-trippable schemas by their exact JSON text; exotic
++    or non-round-trippable values fall back to direct validation. Deeply nested
++    or cyclic schemas still raise ``RecursionError``.
++    """
++    try:
++        key = json.dumps(schema, allow_nan=False)
++        cacheable = json.loads(key) == schema
++    except (TypeError, ValueError):
++        cacheable = False
++    if cacheable:
++        return _cached_json_schema_error(key)
++    try:
++        Draft202012Validator.check_schema(schema)
++    except SchemaError as e:
++        return str(e)
++    return None
++
++
++@functools.lru_cache(maxsize=512)
++def _cached_json_schema_error(schema_json: str) -> Optional[str]:
++    try:
++        Draft202012Validator.check_schema(json.loads(schema_json))
++    except SchemaError as e:
++        return str(e)
++    return None
++
++
+ def normalize_json_schema_types(schema: Any) -> None:
+     """
+     Walk a JSON Schema in place and rewrite non-standard ``"type"`` values
+diff --git a/python/sglang/srt/managers/detokenizer_manager.py b/python/sglang/srt/managers/detokenizer_manager.py
+index 7cb5de0353..7af1fc8c6b 100644
+--- a/python/sglang/srt/managers/detokenizer_manager.py
++++ b/python/sglang/srt/managers/detokenizer_manager.py
+@@ -342,16 +342,13 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
+ 
+         # Decode token ids to strings
+         if not self.disable_tokenizer_batch_decode:
+-            surr_texts = self._grouped_batch_decode(
+-                surr_ids,
+-                recv_obj.skip_special_tokens,
+-                recv_obj.spaces_between_special_tokens,
+-            )
+-            read_texts = self._grouped_batch_decode(
+-                read_ids,
+-                recv_obj.skip_special_tokens,
+-                recv_obj.spaces_between_special_tokens,
++            decoded_both = self._grouped_batch_decode(
++                surr_ids + read_ids,
++                list(recv_obj.skip_special_tokens) * 2,
++                list(recv_obj.spaces_between_special_tokens) * 2,
+             )
++            surr_texts = decoded_both[:bs]
++            read_texts = decoded_both[bs:]
+         else:
+             # Do not use batch decode to prevent some detokenization edge cases (e.g., gpt-oss).
+             surr_texts = [
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index dcec0aa0f5..59c2074d73 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -621,7 +621,7 @@ class GenerateReqInput:
+             self.text = self.text * self.parallel_sample_num
+         elif self.input_ids is not None:
+             if not isinstance(self.input_ids, list) or not isinstance(
+-                self.input_ids[0], list
++                self.input_ids[0], (list, array)
+             ):
+                 raise ValueError(
+                     "input_ids should be a list of lists for batch processing."
+diff --git a/python/sglang/srt/managers/min_free_slots_delayer.py b/python/sglang/srt/managers/min_free_slots_delayer.py
+index 9e31e2107c..4498fe2bf8 100644
+--- a/python/sglang/srt/managers/min_free_slots_delayer.py
++++ b/python/sglang/srt/managers/min_free_slots_delayer.py
+@@ -1,4 +1,5 @@
+-from typing import Optional
++import time
++from typing import Callable, Optional, Sequence
+ 
+ 
+ def resolve_min_free_slots(
+@@ -27,12 +28,129 @@ class MinFreeSlotsDelayer:
+     request slots free up, batching them into one admission instead of one at a
+     time. Useful when each admission is expensive (e.g. DFlash's draft prefill).
+ 
++    When ``release_queue_len`` is set, the hold also ends once that many waiting
++    requests accumulate, preventing excess queuing latency under bursts.
++
+     Per-rank local: running-batch slots are private to each DP rank, so a rank
+     with free slots does not wait for a congested peer.
+     """
+ 
+-    def __init__(self, min_free_slots: int):
++    def __init__(
++        self,
++        min_free_slots: int,
++        release_queue_len: Optional[int] = None,
++    ):
+         self._min_free_slots = min_free_slots
++        self._release_queue_len = release_queue_len
++
++    def should_delay(
++        self,
++        *,
++        running_bs: int,
++        num_allocatable_reqs: int,
++        num_waiting_reqs: int = 0,
++    ) -> bool:
++        if running_bs <= 0 or num_allocatable_reqs >= self._min_free_slots:
++            return False
++        if (
++            self._release_queue_len is not None
++            and num_waiting_reqs >= self._release_queue_len
++        ):
++            return False
++        return True
++
++
++class ShortPrefillHold:
++    """Bounded coalescing hold for short cached prefills while many requests decode.
++
++    Delays admission of a small queue of short prefills so concurrent short
++    turns coalesce into one prefill-graph extend batch instead of interrupting
++    active decoders one request at a time.
++
++    Pure runtime-state guards:
++      - Inactive whenever ``running_bs <= decoders_per_prompt`` (zero low-load delay).
++      - Holds only genuinely short requests (``max_work <= max_req_tokens`` and
++        ``sum_work <= max_batch_tokens``); medium/long prompts admit immediately.
++      - Bounded by both pass count (``min(running_bs // n, short_hold_max)``)
++        and wall-clock age (``max_wait_sec``).
++      - Refreshes cached prefill work whenever a request's matched prefix grows
++        (preventing stale work estimates under async HiCache / radix updates).
++    """
++
++    def __init__(
++        self,
++        chunk_tokens: int,
++        short_hold_max: int = 6,
++        decoders_per_prompt: int = 8,
++        max_req_tokens: int = 4096,
++        max_batch_tokens: int = 8192,
++        max_wait_sec: float = 0.12,
++    ):
++        self._chunk_tokens = chunk_tokens
++        self._short_hold_max = short_hold_max
++        self._decoders_per_prompt = decoders_per_prompt
++        self._max_req_tokens = min(chunk_tokens, max_req_tokens)
++        self._max_batch_tokens = min(chunk_tokens, max_batch_tokens)
++        self._max_wait_sec = max_wait_sec
++        self._work: dict[str, tuple[int, int]] = {}  # rid -> (matched_prefix, work)
++        self._age: dict[str, int] = {}
++
++    def _fresh_work(self, req, prefill_work: Callable) -> int:
++        matched = getattr(req, "num_matched_prefix_tokens", 0)
++        cached = self._work.get(req.rid)
++        if cached is not None and cached[0] == matched and matched > 0:
++            return cached[1]
++        work = prefill_work(req)
++        new_matched = getattr(req, "num_matched_prefix_tokens", matched)
++        self._work[req.rid] = (new_matched, work)
++        return work
++
++    def should_wait(
++        self,
++        running_bs: int,
++        waiting_queue: Sequence,
++        prefill_work: Callable,
++        *,
++        is_ready: Optional[Callable] = None,
++    ) -> bool:
++        ready = (
++            waiting_queue
++            if is_ready is None
++            else [r for r in waiting_queue if is_ready(r)]
++        )
++        old_age = self._age
++        self._age = {r.rid: old_age.get(r.rid, -1) + 1 for r in ready}
++        n = len(ready)
++        if not (0 < n * self._decoders_per_prompt < running_bs):
++            return False
++
++        # Use deterministic step-counter aging only (no per-rank wall-clock checks,
++        # which can diverge across TP ranks and cause collective deadlocks).
++        works = [self._fresh_work(r, prefill_work) for r in ready]
++        # Prune evicted/admitted rids from work cache.
++        if len(self._work) > len(ready) * 2 + 16:
++            live = {r.rid for r in ready}
++            self._work = {k: v for k, v in self._work.items() if k in live}
++
++        return (
++            max(works) <= self._max_req_tokens
++            and sum(works) <= self._max_batch_tokens
++            and max(self._age.values()) < min(running_bs // n, self._short_hold_max)
++        )
++
++    def stalls_many(self, running_bs: int) -> bool:
++        return self._decoders_per_prompt < running_bs
+ 
+-    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
+-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
++    @staticmethod
++    def chunk_yields(
++        chunk_left: int,
++        budget: int,
++        waiting_queue: Sequence,
++        prefill_work: Callable,
++        *,
++        short_cap: Optional[int] = None,
++    ) -> bool:
++        limit = min(chunk_left, budget)
++        if short_cap is not None:
++            limit = min(limit, short_cap)
++        return any(prefill_work(r) < limit for r in waiting_queue)
+diff --git a/python/sglang/srt/managers/prefill_delayer.py b/python/sglang/srt/managers/prefill_delayer.py
+index d74c934507..159a94149b 100644
+--- a/python/sglang/srt/managers/prefill_delayer.py
++++ b/python/sglang/srt/managers/prefill_delayer.py
+@@ -193,6 +193,8 @@ class PrefillDelayer:
+                 and (time.perf_counter() - prev_state.start_time) * 1000.0
+                 >= self._max_delay_ms
+             ),
++            # Without attention DP all TP ranks hold rank 0's row; only a wait reads the local clock.
++            local_only=prev_state is None and not self.attn_dp_enabled,
+         )
+         global_prefillable = tp0_info[:, 0]
+         global_token_watermark_force_allow = tp0_info[:, 1]
+@@ -359,6 +361,7 @@ class PrefillDelayer:
+         max_prefill_bs: int = 0,
+         waiting_queue_len: int = 0,
+         queue_timeout_expired: bool = False,
++        local_only: bool = False,
+     ):
+         local_info = torch.tensor(
+             [
+@@ -372,6 +375,8 @@ class PrefillDelayer:
+             device=self._gather_device,
+             dtype=torch.int64,
+         )
++        if local_only:
++            return local_info[None]
+         all_gather_single(
+             self._global_info_buffer.flatten(),
+             local_info,
+@@ -394,6 +399,9 @@ class PrefillDelayerSinglePassExecutor:
+ 
+     def finalize(self, *, actual_prefill_bs: int) -> int:
+         if not self._called:
++            # Non-DP TP ranks share one queue: skip unnecessary all-gather.
++            if not self._prefill_delayer.attn_dp_enabled:
++                return actual_prefill_bs
+             self.negotiate_should_allow_prefill(local_prefillable=False)
+ 
+         _record_single_pass_result(
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index f913abe9bc..9d1e40758a 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1686,6 +1686,8 @@ class Req(ReqDllmMixin):
+             and 0 <= n_have_output <= len(self.output_ids)
+         ):
+             self.full_untruncated_fill_ids.extend(self.output_ids[n_have_output:])
++        elif not self.output_ids:
++            self.full_untruncated_fill_ids = self.origin_input_ids
+         else:
+             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
+ 
+@@ -2719,9 +2721,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         return self.dllm_config is not None
+ 
+     def grammar_needs_sync(self) -> bool:
+-        """Whether grammar forces this batch onto the synchronous path, i.e. the
+-        previous batch's result is resolved before this forward."""
+-        return self.has_grammar and not self.spec_algorithm.supports_grammar_overlap()
++        """Whether a spec algorithm that cannot advance the grammar FSM inside
++        verify() needs this batch's result processed before the next schedule."""
++        return (
++            self.has_grammar
++            and not self.spec_algorithm.is_none()
++            and not self.spec_algorithm.supports_grammar_overlap()
++        )
+ 
+     def prepare_encoder_info_extend(
+         self, input_ids: List[array[int]], seq_lens: List[int]
+@@ -3290,7 +3296,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         if not self.spec_algorithm.is_none():
+             # Spec keeps no per-step out_cache_loc on the running batch; gather
+             # each tail's bonus slot at the committed length (rebound under overlap).
+-            tail_base = torch.tensor(
++            tail_base = async_h2d(
+                 [r.seqlen - 1 for r in running_batch.reqs],
+                 dtype=torch.int64,
+                 device=self.seq_lens.device,
+diff --git a/python/sglang/srt/managers/schedule_policy.py b/python/sglang/srt/managers/schedule_policy.py
+index debb575616..09cac80589 100644
+--- a/python/sglang/srt/managers/schedule_policy.py
++++ b/python/sglang/srt/managers/schedule_policy.py
+@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
+ 
+ import os
+ import random
++import time
+ from collections import Counter
+ from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+@@ -71,6 +72,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
+     zero_match_result,
+ )
+ from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
++from sglang.srt.mem_cache.prefill_budget import (
++    SharedSWAPrefillBudget,
++    SWAPrefillBudget,
++)
+ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+ from sglang.srt.mem_cache.unified_cache.components import (
+     CacheTransferPhase,
+@@ -209,12 +214,14 @@ class SchedulePolicy:
+ 
+         # It is used to find the matching prefix for in-batch prefix caching.
+         self.waiting_queue_radix_tree = RadixCache.create_simulated()
++        self._waiting_queue_radix_tree_dirty = False
+ 
+     def calc_priority(
+         self,
+         waiting_queue: List[Req],
+         running_batch: Optional[ScheduleBatch] = None,
+         processed_tokens: int = 0,
++        match_epoch: Optional[int] = None,
+     ) -> None:
+         policy = self._determine_active_policy(waiting_queue)
+ 
+@@ -226,7 +233,28 @@ class SchedulePolicy:
+             and get_disagg().disaggregation_mode != "decode"
+         ):
+             for r in waiting_queue:
+-                match_kv_cache(r, self.tree_cache)
++                prefix_ids = (
++                    r.origin_input_ids
++                    if not r.output_ids
++                    else r.origin_input_ids + r.output_ids
++                )
++                max_prefix_len = (
++                    r._compute_max_prefix_len(len(prefix_ids))
++                    if r.positional_embed_overrides is None
++                    else None
++                )
++                match_result = match_kv_cache(
++                    r,
++                    self.tree_cache,
++                    prefix_ids,
++                    max_prefix_len=max_prefix_len,
++                )
++                if match_epoch is not None:
++                    r._prefill_match_epoch = match_epoch
++                    r._prefill_match_capped = r.positional_embed_overrides is None
++                    r._match_protected_len_none = (
++                        match_result.cache_protected_len is None
++                    )
+ 
+         if self.policy == CacheAgnosticPolicy.FCFS:
+             if self.enable_priority_scheduling:
+@@ -235,7 +263,7 @@ class SchedulePolicy:
+                 )
+         elif isinstance(policy, CacheAwarePolicy):
+             temporary_deprioritized = self._compute_prefix_matches(
+-                waiting_queue, policy
++                waiting_queue, policy, match_epoch=match_epoch
+             )
+             if policy == CacheAwarePolicy.LPM:
+                 SchedulePolicy._sort_by_longest_prefix(
+@@ -249,7 +277,9 @@ class SchedulePolicy:
+                 )
+             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+                 SchedulePolicy._sort_by_shortest_prefill(
+-                    waiting_queue, temporary_deprioritized
++                    waiting_queue,
++                    temporary_deprioritized,
++                    age_sec=get_schedule().shortest_prefill_age_sec,
+                 )
+                 self._shortest_prefill_calls += 1
+                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
+@@ -344,16 +374,40 @@ class SchedulePolicy:
+                 raise ValueError(f"Unknown schedule_policy: {policy=}")
+ 
+     def _compute_prefix_matches(
+-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
++        self,
++        waiting_queue: List[Req],
++        policy: CacheAwarePolicy,
++        match_epoch: Optional[int] = None,
+     ) -> Set[int]:
+         temporary_deprioritized: Set[int] = set()
+-        self.waiting_queue_radix_tree.reset()
++        check_in_batch = len(waiting_queue) > 1
++        if check_in_batch and self._waiting_queue_radix_tree_dirty:
++            self.waiting_queue_radix_tree.reset()
++            self._waiting_queue_radix_tree_dirty = False
+ 
+         for r in waiting_queue:
+-            prefix_ids = r.origin_input_ids + r.output_ids
++            prefix_ids = (
++                r.origin_input_ids
++                if not r.output_ids
++                else r.origin_input_ids + r.output_ids
++            )
+             extra_key = r.extra_key
+             cache_salt = r.cache_salt
+-            match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
++            max_prefix_len = (
++                r._compute_max_prefix_len(len(prefix_ids))
++                if r.positional_embed_overrides is None
++                else None
++            )
++            match_result = match_kv_cache(
++                r,
++                self.tree_cache,
++                prefix_ids,
++                max_prefix_len=max_prefix_len,
++            )
++            if match_epoch is not None:
++                r._prefill_match_epoch = match_epoch
++                r._prefill_match_capped = r.positional_embed_overrides is None
++                r._match_protected_len_none = match_result.cache_protected_len is None
+ 
+             # NOTE(sang): This logic is for in-batch prefix caching;
+             # If there are more than 1 request that have small matching prefix from
+@@ -362,7 +416,7 @@ class SchedulePolicy:
+             # We prefer to set IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD > 0 because too small
+             # threshold means we cannot use in-batch prefix caching for short prefixes.
+             # It is kind of common when the engine is long running (e.g., imagine the prefix "the").
+-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
++            if check_in_batch and r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                 match_result = self.waiting_queue_radix_tree.match_prefix(
+                     MatchPrefixParams(
+                         key=RadixKey(
+@@ -393,6 +447,7 @@ class SchedulePolicy:
+                             value=torch.empty(len(prefix_ids), dtype=torch.bool),
+                         )
+                     )
++                    self._waiting_queue_radix_tree_dirty = True
+         return temporary_deprioritized
+ 
+     @staticmethod
+@@ -404,14 +459,43 @@ class SchedulePolicy:
+ 
+     @staticmethod
+     def _sort_by_shortest_prefill(
+-        waiting_queue: List[Req], temporary_deprioritized: Set[int]
++        waiting_queue: List[Req],
++        temporary_deprioritized: Set[int],
++        age_sec: float = 0.0,
+     ) -> None:
+         # Prioritize short uncached prefills while deferring duplicate prefixes.
++        # Deterministic monotonic step-counter aging (identical across all TP
++        # ranks; zero per-rank wall-clock drift) prevents long-prompt starvation.
++        step = getattr(SchedulePolicy, "_spf_step", 0) + 1
++        SchedulePolicy._spf_step = step
++        for r in waiting_queue:
++            if not hasattr(r, "_spf_entry_step"):
++                r._spf_entry_step = step
++
++        if age_sec > 0.0:
++            # Convert age_sec to deterministic scheduler steps (~10 steps/sec).
++            age_steps = max(1.0, age_sec * 10.0)
++
++            def _aged_key(r: Req):
++                work = SchedulePolicy._shortest_prefill_work(r)
++                entry_step = r._spf_entry_step
++                waited_steps = max(0, step - entry_step)
++                return (
++                    r.rid in temporary_deprioritized,
++                    work / (1.0 + waited_steps / age_steps),
++                    entry_step,
++                    r.rid,
++                )
++
++            waiting_queue.sort(key=_aged_key)
++            return
++
+         waiting_queue.sort(
+             key=lambda r: (
+                 r.rid in temporary_deprioritized,
+                 SchedulePolicy._shortest_prefill_work(r),
+-                r.time_stats.wait_queue_entry_time,
++                r._spf_entry_step,
++                r.rid,
+             )
+         )
+ 
+@@ -435,7 +519,13 @@ class SchedulePolicy:
+         if not reserved:
+             return None
+         # Page alignment keeps continuation boundaries allocator-compatible.
+-        return (budget - reserved) // page_size * page_size
++        # A continuing chunk shorter than the sliding window corrupts later chunks' SWA layers.
++        window = (
++            self.tree_cache.swa_retain_window if self.tree_cache.supports_swa() else None
++        )
++        floor = _ceil_div(window, page_size) * page_size if window else page_size
++        limit = max((budget - reserved) // page_size * page_size, floor)
++        return limit if limit < budget else None
+ 
+     @staticmethod
+     def _sort_by_longest_prefix(
+@@ -568,6 +658,9 @@ class SchedulePolicy:
+             logger.info(f"waiting_keys_after={waiting_keys_after}")
+ 
+ 
++_RECOMPUTE_HOST_HIT = object()
++
++
+ class AddReqResult(Enum):
+     CONTINUE = auto()  # Continue to add requests
+     NO_TOKEN = auto()  # No token left
+@@ -605,6 +698,8 @@ def mamba_prefill_chunk_grid() -> int:
+ 
+ 
+ class PrefillAdder:
++    _logged_host_hit_recompute = False
++
+     def __init__(
+         self,
+         page_size: int,
+@@ -670,14 +765,28 @@ class PrefillAdder:
+         self.log_replay_tokens = 0
+         self.reprocessed_log_input_tokens = 0
+ 
++        self._chunked_tail_reserved_tokens = 0
+         if running_batch is not None:
+             # Estimate the offset in the remaining token space
+-            self.memory_budget.total_offset += sum(
++            running_total_offset = sum(
+                 [
+                     self._get_running_request_total_token_offset(r)
+                     for r in running_batch.reqs
+                 ]
+             )
++            if running_batch.reqs:
++                next_decode_tokens = running_batch.new_tokens_required_next_decode()
++                # Floor Full-KV immediate and total reservations by the exact
++                # speculative tokens check_decode_mem() will demand next step so
++                # near-EOS high-concurrency batches never trigger retractions.
++                extra_cur = max(0, next_decode_tokens - num_mixed_decode_tokens)
++                self.memory_budget.current_offset += extra_cur
++                running_total_offset = max(running_total_offset, extra_cur)
++                if hasattr(self.memory_budget, "swa_offset"):
++                    # Reserve SWA slots for running requests' next decode step so
++                    # prefill admission cannot trigger immediate SWA decode retractions.
++                    self.memory_budget.swa_offset += next_decode_tokens
++            self.memory_budget.total_offset += running_total_offset
+ 
+         # DeepSeek V4 HiSparse wraps an SWATokenToKVPoolAllocator internally and
+         # exposes the full SWA allocator interface.
+@@ -793,6 +902,32 @@ class PrefillAdder:
+             * ratio
+         )
+ 
++    def reserve_chunked_req_tail(self, req: Req, *, already_admitted: bool) -> None:
++        """Reserve unprefilled prompt tail + decode headroom of an active chunked_req
++        so concurrent admissions cannot over-commit KV slots promised to it."""
++        if self._chunked_tail_reserved_tokens > 0 or req is None:
++            return
++        committed_end = req.extend_end if already_admitted else req.prefix_len
++        rem_prompt = max(0, len(req.full_untruncated_fill_ids) - committed_end)
++        ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
++        decode_headroom = int(
++            min(
++                max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
++                CLIP_MAX_NEW_TOKENS,
++            )
++            * ratio
++        )
++        reserve = self.ceil_paged_tokens(rem_prompt) + decode_headroom
++        if reserve > 0:
++            self.memory_budget.total_offset += reserve
++            self._chunked_tail_reserved_tokens = reserve
++
++    def release_chunked_req_tail(self) -> None:
++        """Release temporary tail reservation before admitting the yielded chunked_req."""
++        if self._chunked_tail_reserved_tokens > 0:
++            self.memory_budget.total_offset -= self._chunked_tail_reserved_tokens
++            self._chunked_tail_reserved_tokens = 0
++
+     @property
+     def rem_total_tokens(self):
+         return self.memory_budget.remaining_total
+@@ -1426,24 +1561,68 @@ class PrefillAdder:
+         request_slot_reserve = self._request_slot_reserve_for_req(req)
+         total_tokens += request_slot_reserve
+ 
++        attempts = (True, False) if req.needs_host_load_back() else (False,)
++        for load_back in attempts:
++            result = self._admit_one_req(
++                req,
++                load_back=load_back,
++                max_new=max_new,
++                total_tokens=total_tokens,
++                mamba_gap_reserve=mamba_gap_reserve,
++                has_chunked_req=has_chunked_req,
++                truncation_align_size=truncation_align_size,
++            )
++            if result is not _RECOMPUTE_HOST_HIT:
++                return result
++        return AddReqResult.NO_TOKEN
++
++    def _admit_one_req(
++        self,
++        req: Req,
++        *,
++        load_back: bool,
++        max_new: int,
++        total_tokens: int,
++        mamba_gap_reserve: int,
++        has_chunked_req: bool,
++        truncation_align_size: Optional[int],
++    ):
++        swa_evictable = (
++            self.tree_cache.swa_evictable_size()
++            if load_back and self._has_separate_swa_budget()
++            else None
++        )
++
+         # The temporary pin excludes this prefix from the evictable budget.
+         # Selection itself neither allocates slots nor materializes host hits.
+-        with self._lock_node(req.last_node):
++        # Pin host hits as well so same-batch admissions cannot evict them
++        # before H2D load-back begins.
++        with (
++            self._lock_node(req.last_node),
++            self._lock_node(req.best_match_node, lock_host=True)
++            if load_back and isinstance(self.tree_cache, UnifiedRadixCache)
++            else nullcontext(),
++        ):
+             admission = self._select_prefill_admission(
+                 req,
+                 total_tokens=total_tokens,
+-                host_hit_length=req.host_hit_length,
+-                swa_host_hit_length=req.swa_host_hit_length,
++                host_hit_length=req.host_hit_length if load_back else 0,
++                swa_host_hit_length=req.swa_host_hit_length if load_back else 0,
+                 truncation_align_size=truncation_align_size,
+                 has_chunked_req=has_chunked_req,
+             )
+             if isinstance(admission, AddReqResult):
+                 if admission is AddReqResult.NO_TOKEN:
++                    if swa_evictable is not None and self._recompute_refused_host_hit(
++                        req, max_new, total_tokens, swa_evictable
++                    ):
++                        return _RECOMPUTE_HOST_HIT
+                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
+                 return admission
+ 
+             # A rejected candidate must not report prefillable or queue H2D.
+-            if (self.prefill_delayer_single_pass is not None) and (
++            # Once this pass prefills, holding the rest back saves no forward.
++            if self.prefill_delayer_single_pass is not None and not self.can_run_list and (
+                 not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
+                     local_prefillable=True,
+                     running_batch=self.running_batch.batch_size(),
+@@ -1467,7 +1646,7 @@ class PrefillAdder:
+                 ):
+                     return AddReqResult.OTHER
+ 
+-            if req.needs_host_load_back():
++            if load_back:
+                 load_max_new = min(max_new, admission.max_new_tokens)
+                 # Reclaim can write back device victims and evict host leaves.
+                 # Pin the selected host/aux match until load-back owns its locks.
+@@ -1589,6 +1768,60 @@ class PrefillAdder:
+         # This verdict controls the next candidate, not the committed request.
+         return self.budget_state()
+ 
++    def _has_separate_swa_budget(self) -> bool:
++        budget = self.memory_budget
++        return (
++            isinstance(budget, SWAPrefillBudget)
++            and not isinstance(budget, SharedSWAPrefillBudget)
++            and not budget.req_ring
++        )
++
++    def _recompute_refused_host_hit(
++        self,
++        req: Req,
++        max_new: int,
++        total_tokens: int,
++        swa_evictable_before_pins: int,
++    ) -> bool:
++        """Fall back to recomputing when a host hit's SWA pin exceeds the SWA pool."""
++        budget = self.memory_budget
++        if (
++            self.tree_cache.buffer_pipeline is not None
++            or total_tokens >= self.rem_total_tokens
++        ):
++            return False
++        pinned = swa_evictable_before_pins - self.tree_cache.swa_evictable_size()
++        best = self.token_to_kv_pool_allocator.size_swa - pinned
++        prefix_len = req.prefix_len + req.host_hit_length
++        chunk_limit = self.rem_chunk_tokens
++        if chunk_limit is not None:
++            chunk_limit -= self._replay_len(req, prefix_len)
++        needed = budget.swa_tokens(
++            budget.ceil_paged_tokens(len(req.full_untruncated_fill_ids) - prefix_len),
++            max_new,
++            chunk_limit=chunk_limit,
++            swa_host_hit_length=req.swa_host_hit_length,
++        )
++        if needed < best:
++            return False
++        if needed >= self.token_to_kv_pool_allocator.size_swa and chunk_limit:
++            headroom = budget.swa_tokens(
++                0, max_new, swa_host_hit_length=req.swa_host_hit_length
++            )
++            if best - headroom >= self.page_size:
++                return False
++        if not PrefillAdder._logged_host_hit_recompute:
++            PrefillAdder._logged_host_hit_recompute = True
++            logger.info(
++                "Recomputing a host-cached prefix the SWA pool can never load back: "
++                "rid=%s needs %d SWA tokens, pool %d less %d pinned by its load-back",
++                req.rid,
++                needed,
++                self.token_to_kv_pool_allocator.size_swa,
++                pinned,
++            )
++        return True
++
+     def _select_prefill_admission(
+         self,
+         req: Req,
+@@ -1644,10 +1877,7 @@ class PrefillAdder:
+                 return AddReqResult.OTHER
+             max_new_tokens = 0
+         elif chunk_tokens_limit is not None and chunk_fit_tokens > chunk_tokens_limit:
+-            if (
+-                has_chunked_req
+-                and get_schedule().schedule_policy == "shortest-prefill-first"
+-            ):
++            if has_chunked_req:
+                 # Only one unfinished chunked request can be tracked.
+                 return AddReqResult.OTHER
+             if self.exact_chunk_fill:
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index a50c08585b..886bfb77e5 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -196,6 +196,7 @@ from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+ from sglang.srt.managers.min_free_slots_delayer import (
+     MinFreeSlotsDelayer,
+     resolve_min_free_slots,
++    ShortPrefillHold,
+ )
+ from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
+ from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+@@ -300,6 +301,7 @@ from sglang.srt.mem_cache.common import (
+     checkpoint_kv_cache,
+     discard_kv_cache_backup,
+     release_kv_cache,
++    match_kv_cache,
+ )
+ from sglang.srt.mem_cache.events import KvEventLoraNames
+ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+@@ -388,6 +390,7 @@ else:
+ 
+ logger = logging.getLogger(__name__)
+ 
++_LOGPROB_PREFILL_TOKENS = 16384
+ 
+ def _prewarm_hccl_group(device, group, device_module):
+     warmup_tensor = torch.zeros(1, dtype=torch.int32, device=device)
+@@ -613,6 +616,7 @@ class Scheduler(
+         )
+         self.disable_radix_cache = result.disable_radix_cache
+         self.tree_cache = result.tree_cache
++        self._write_fence_controller = None
+         if self.enable_hierarchical_cache:
+             cache_controller = self.tree_cache.cache_controller
+             if cache_controller is not None:
+@@ -622,6 +626,8 @@ class Scheduler(
+                 cache_controller.write_fence_stream = (
+                     self.tp_worker.model_runner.forward_stream
+                 )
++                cache_controller.forward_on_fence_stream = self.enable_overlap
++                self._write_fence_controller = cache_controller
+                 if self.enable_unified_memory:
+                     # Keep device rows stable until host transfers are acknowledged.
+                     # Queue reads and relocation both run on the scheduler thread.
+@@ -1232,7 +1238,8 @@ class Scheduler(
+         )
+         if min_free_slots is not None:
+             self.min_free_slots_delayer = MinFreeSlotsDelayer(
+-                min_free_slots=min_free_slots
++                min_free_slots=min_free_slots,
++                release_queue_len=min_free_slots,
+             )
+         if not get_parallel().pp_max_micro_batch_size:
+             get_context().override(
+@@ -1349,12 +1356,26 @@ class Scheduler(
+         self._deferred_input_requests: List = []
+ 
+     def init_chunked_prefill(self):
+-        self.chunked_prefill_size = get_schedule().chunked_prefill_size
+-        self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
++        sched_cfg = get_schedule()
++        self.chunked_prefill_size = sched_cfg.chunked_prefill_size
++        self.prefill_decode_interval = sched_cfg.prefill_decode_interval or 0
+         self._prefill_decode_interval_remaining = 0
+-        self.prefill_decode_interval_min_bs = (
+-            get_schedule().prefill_decode_interval_min_bs
++        self.prefill_decode_interval_min_bs = sched_cfg.prefill_decode_interval_min_bs
++        self.prefill_decode_interval_max_tokens = (
++            sched_cfg.prefill_decode_interval_max_tokens
+         )
++        self.prefill_decode_interval_chunk = sched_cfg.prefill_decode_interval_chunk
++        self.adaptive_chunk_mid_tokens = sched_cfg.adaptive_chunk_mid_tokens
++        self.adaptive_chunk_hi_tokens = (
++            sched_cfg.adaptive_chunk_hi_tokens or sched_cfg.adaptive_chunk_mid_tokens
++        )
++        self.adaptive_chunk_mid_bs = sched_cfg.adaptive_chunk_mid_bs
++        self.adaptive_chunk_hi_bs = sched_cfg.adaptive_chunk_hi_bs
++        self.hicache_max_load_tokens_per_batch = (
++            sched_cfg.hicache_max_load_tokens_per_batch
++        )
++        self._chunk_yield_streak = 0
++        self._last_extend_backlog_dominated = False
+         uses_transformers_backend = (
+             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
+         )
+@@ -1374,8 +1395,21 @@ class Scheduler(
+         self.chunked_req = None
+         self._pending_chunked_abort_req = None
+         self.is_mixed_chunk = (
+-            self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
++            self.chunked_prefill_size is not None and sched_cfg.enable_mixed_chunk
+         )
++        self.short_prefill_hold = None
++        self.lead_batch = None
++        self._prefill_match_epoch = 0
++        if (
++            self.chunked_prefill_size
++            and self.spec_algorithm.is_dflash_family()
++            and envs.SGLANG_SHORT_PREFILL_HOLD.get()
++        ):
++            self.short_prefill_hold = ShortPrefillHold(self.chunked_prefill_size)
++        self.verify_riders = getattr(self.model_worker, "verify_riders", 0)
++        if self.verify_riders:
++            self.model_worker.draft_prompts = self.enable_overlap
++        self.rider_graph_cap = get_exec().graph.cuda_graph_config.prefill.max_bs
+ 
+     def maybe_init_dynamic_chunk_sizer(self) -> None:
+         """Profile a PP prefill latency model that sizes chunks per stage."""
+@@ -1403,7 +1437,29 @@ class Scheduler(
+ 
+         # A small running batch admits prefill every round so it can grow;
+         # the interval only protects decode once the batch is large enough.
+-        if running_batch.batch_size() < self.prefill_decode_interval_min_bs:
++        running_bs = running_batch.batch_size()
++        if running_bs < self.prefill_decode_interval_min_bs:
++            self._prefill_decode_interval_remaining = 0
++            return False
++
++        # General arrival-coalescing release (same 8:1 ratio as ShortPrefillHold):
++        # once enough waiting requests accumulate, admit the coalesced batch now.
++        if (
++            self.chunked_req is None
++            and self.prefill_decode_interval > 0
++            and len(self.waiting_queue) * 8 >= running_bs
++        ):
++            self._prefill_decode_interval_remaining = 0
++            return False
++
++        # General queuing-pressure release: stop deferring if uncached prefill
++        # backlog exceeds adaptive_chunk_mid_tokens per active decoder (Q / B > mid).
++        if (
++            self.adaptive_chunk_mid_tokens > 0
++            and running_bs > 0
++            and self._queued_prefill_tokens()
++            > running_bs * self.adaptive_chunk_mid_tokens
++        ):
+             self._prefill_decode_interval_remaining = 0
+             return False
+ 
+@@ -1411,18 +1467,51 @@ class Scheduler(
+         return True
+ 
+     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
+-        if self.prefill_decode_interval == 0 or batch is None:
++        if batch is None or (
++            self.prefill_decode_interval == 0
++            and self.prefill_decode_interval_chunk == 0
++        ):
+             return
+ 
+         # DP attention synchronizes this flag across ranks. This keeps every
+         # rank on the same prefill/decode cadence even when only one rank has
+         # local prefill work. Non-DP scheduling can use the local mode directly.
+-        is_extend = (
+-            batch.is_extend_in_batch
+-            if self.require_mlp_sync
+-            else batch.forward_mode.is_extend()
+-        )
+-        if is_extend:
++        if self.require_mlp_sync:
++            if batch.is_extend_in_batch and self.prefill_decode_interval > 0:
++                self._prefill_decode_interval_remaining = self.prefill_decode_interval
++            return
++
++        if not batch.forward_mode.is_extend():
++            return
++
++        # Middle chunk of a long prefill: insert decode breathing rounds when
++        # decoders dominate and queued prefill backlog is within interactive bounds.
++        if not batch.contains_last_prefill_chunk:
++            if (
++                self.prefill_decode_interval_chunk > 0
++                and not self._last_extend_backlog_dominated
++            ):
++                self._prefill_decode_interval_remaining = (
++                    self.prefill_decode_interval_chunk
++                )
++            return
++
++        if self.prefill_decode_interval == 0:
++            return
++
++        max_tokens = self.prefill_decode_interval_max_tokens
++        if max_tokens == 0:
++            self._prefill_decode_interval_remaining = self.prefill_decode_interval
++            return
++
++        # Arm post-short PDI only when no chunked request is active AND no long
++        # prompt (> max_tokens) is waiting behind this short batch; otherwise a
++        # jumping short turn under SPF would repeatedly stall waiting long prompts.
++        if (
++            self.chunked_req is None
++            and (batch.extend_num_tokens or 0) <= max_tokens
++            and not self._has_long_waiting_prefill(max_tokens)
++        ):
+             self._prefill_decode_interval_remaining = self.prefill_decode_interval
+ 
+     def init_metrics_reporter(self) -> None:
+@@ -2080,22 +2169,12 @@ class Scheduler(
+                 self._record_scheduler_state_for_paused_engine()
+                 continue
+ 
+-            # Get the next batch to run
+-            plan = self.get_next_batch_to_run(
+-                running_batch=self.running_batch, last_batch=self.last_batch
++            process_last_batch_early = self.should_process_last_batch_early(
++                self.last_batch
+             )
+-            self.running_batch = plan.running_batch
+-            batch = plan.batch_to_run
+-            self.cur_batch_for_debug = batch
+-            disable_overlap_for_batch = self.is_disable_overlap_for_batch(
+-                batch, last_batch=self.last_batch
+-            )
+-
+-            # If we do not need to overlap the current batch with the last batch,
+-            # we can process the last batch immediately.
+-            if disable_overlap_for_batch:
++            if process_last_batch_early:
+                 pop_and_process()
+-                # Opportunistic flush at the disable_overlap sync boundary:
++                # Opportunistic flush at the early-processing sync boundary:
+                 # forward_stream is idle (prev forward drained, next not launched),
+                 # so `_flush`'s non-urgent guard compacts freely. Sync-free, best-effort.
+                 if self.enable_unified_memory:
+@@ -2104,8 +2183,33 @@ class Scheduler(
+                     except Exception:
+                         pass
+ 
++            # Get the next batch to run
++            plan = self.get_next_batch_to_run(
++                running_batch=self.running_batch, last_batch=self.last_batch
++            )
++            self.running_batch = plan.running_batch
++            batch = plan.batch_to_run
++            self.cur_batch_for_debug = batch
++
++            # Short-prefill lead batch without riders drains a prior non-extend batch
++            # before launch so its TTFT does not wait behind a long decode step.
++            drain_lead_batch = (
++                not process_last_batch_early
++                and batch is not None
++                and batch is self.lead_batch
++                and self.last_batch is not None
++                and not self.require_mlp_sync
++                and not batch.decoding_reqs
++            )
++            if drain_lead_batch:
++                self.lead_batch = None
++                pop_and_process()
++
+             # Launch the current batch
+             if batch:
++                batch.prev_result_drained = process_last_batch_early or drain_lead_batch
++                if self._write_fence_controller is not None:
++                    self._write_fence_controller.mark_write_fence()
+                 batch_result = self.run_batch(batch)
+                 # Fence result processing behind this forward's shared reads.
+                 self._apply_war_barrier()
+@@ -2116,7 +2220,7 @@ class Scheduler(
+ 
+             # Process the last batch
+             if self.last_batch:
+-                if not disable_overlap_for_batch:
++                if not (process_last_batch_early or drain_lead_batch):
+                     pop_and_process()
+             elif batch is None:
+                 # When the server is idle, do self-check and re-init some states
+@@ -2133,43 +2237,40 @@ class Scheduler(
+             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
+                 self.invariant_checker.self_check_during_busy()
+ 
+-    def is_disable_overlap_for_batch(
+-        self, batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
++    def should_process_last_batch_early(
++        self, last_batch: Optional[ScheduleBatch]
+     ) -> bool:
+-        # For two consecutive prefill batches, we disable overlap to improve the TTFT of the first batch.
+-        # This might slightly hurt the throughput, so we use an environment variable to control it.
+-        # In DP attention mode, use the globally synchronized is_extend_in_batch
+-        # so all DP ranks make the same overlap decision (avoiding deadlock).
+-        # In non-DP mode, use the local forward_mode directly.
+-        if self.require_mlp_sync:
+-            is_extend = lambda b: b and b.is_extend_in_batch
+-        else:
+-            is_extend = lambda b: b and b.forward_mode.is_extend()
+-
+-        batch_is_extend = is_extend(batch)
+-        last_batch_is_extend = is_extend(last_batch)
+-
+-        disable_overlap_for_batch = (
+-            envs.SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP.get()
+-            and batch_is_extend
+-            and last_batch_is_extend
+-        )
++        """Whether to process the last result before scheduling the next batch,
++        not after launching it, so the requests it finishes are never launched."""
++        if last_batch is None:
++            return False
+ 
+-        # Sync so the FSM advance lands before the next batch's bitmask. Permanent
+-        # path for host-draft algorithms, not a pending migration.
+-        need_grammar_sync = (
+-            batch
+-            and not batch.spec_algorithm.is_none()
+-            and batch.grammar_needs_sync()
+-            and batch.forward_mode.is_decode()
+-            and len(self.result_queue) > 0
+-        )
++        # A prefill's result goes early, for its TTFT. Under DP, is_extend_in_batch is
++        # synced, so all ranks decide the same (no deadlock).
++        if envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get():
++            if self.require_mlp_sync:
++                last_batch_is_extend = last_batch.is_extend_in_batch
++            else:
++                # Drain eagerly before another large prefill or an active chunked
++                # request to avoid CUDA launch-queue first-token lag, while keeping
++                # full overlap for short graph-resident later-turn extends -> decode.
++                last_batch_is_extend = (
++                    last_batch.forward_mode.is_extend()
++                    and last_batch.contains_last_prefill_chunk
++                    and (
++                        self.chunked_req is not None
++                        or (
++                            bool(self.waiting_queue)
++                            and (last_batch.extend_num_tokens or 0)
++                            > (self.rider_graph_cap or 4096)
++                        )
++                    )
++                )
++            if last_batch_is_extend:
++                return True
+ 
+-        # Algorithms that support grammar overlap advance the FSM inside verify()
+-        # via the grammar barrier (overlapping the target forward), which resolves
+-        # whatever result is still pending in the queue — including the
+-        # extend->decode boundary — so no grammar-specific overlap disable is needed.
+-        return disable_overlap_for_batch or need_grammar_sync
++        # The next batch's grammar bitmask needs this result's FSM advance.
++        return last_batch.grammar_needs_sync()
+ 
+     def _advance_pending_grammar(self):
+         """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
+@@ -4049,9 +4150,112 @@ class Scheduler(
+ 
+         return res
+ 
++    def _has_long_waiting_prefill(self, threshold: int) -> bool:
++        return any(self._prefill_work(r) > threshold for r in self.waiting_queue)
++
++    def _queued_prefill_tokens(self) -> int:
++        """Total uncached prefill tokens across active chunked_req and waiting_queue."""
++        total = 0
++        if self.chunked_req is not None:
++            total += max(
++                0,
++                len(self.chunked_req.full_untruncated_fill_ids)
++                - self.chunked_req.prefix_len,
++            )
++        for req in self.waiting_queue:
++            total += self._prefill_work(req)
++        return total
++
++    def _effective_chunked_prefill_size(
++        self,
++        running_bs: int,
++        base_chunk: Optional[int],
++        queued_tokens: int,
++    ) -> Tuple[Optional[int], bool]:
++        """General runtime chunk sizing from active decode concurrency & prefill backlog.
++
++        - running_bs < adaptive_chunk_mid_bs (including running_bs == 0): no
++          saturated decode batch to protect -> use full base_chunk.
++        - Otherwise, compute pure Little's-Law per-decoder backlog pressure Q / B.
++          When backlog pressure exceeds adaptive_chunk_mid_tokens, smoothly scale
++          the chunk up to min(base_chunk, Q // B) so large prefill backlogs drain
++          without TTFT starvation; otherwise enforce the interactive
++          decode-protection cap (mid_tokens or hi_tokens at running_bs >= hi_bs).
++        """
++        if base_chunk is None or self.adaptive_chunk_mid_tokens <= 0:
++            return base_chunk, False
++        if running_bs < self.adaptive_chunk_mid_bs:
++            return base_chunk, True
++
++        mid_cap = self.adaptive_chunk_mid_tokens
++        decode_cap = (
++            self.adaptive_chunk_hi_tokens
++            if running_bs >= self.adaptive_chunk_hi_bs
++            else mid_cap
++        )
++        pressure_cap = queued_tokens // max(1, running_bs)
++        if pressure_cap > mid_cap:
++            eff = min(base_chunk, pressure_cap)
++            backlog_dominated = True
++        else:
++            eff = min(base_chunk, decode_cap)
++            backlog_dominated = False
++        align = max(self.page_size, self.truncation_align_size or 1)
++        return max(align, (eff // align) * align), backlog_dominated
++
++    def _lead_piece(self, req, chunk):
++        wo = self._prefill_work(req)
++        if wo <= chunk or not wo % chunk:
++            return 0
++        al = max(self.page_size, self.truncation_align_size or 1)
++        return min(chunk, -(-max(wo % chunk, chunk // 4) // al) * al)
++
++    def _prefill_work(self, req):
++        if (
++            not req.num_matched_prefix_tokens
++            and getattr(req, "_prefill_match_epoch", -1) != self._prefill_match_epoch
++        ):
++            prefix_ids = (
++                req.origin_input_ids
++                if not req.output_ids
++                else req.origin_input_ids + req.output_ids
++            )
++            max_prefix_len = (
++                req._compute_max_prefix_len(len(prefix_ids))
++                if req.positional_embed_overrides is None
++                else None
++            )
++            match_result = match_kv_cache(
++                req,
++                self.tree_cache,
++                prefix_ids,
++                max_prefix_len=max_prefix_len,
++            )
++            req._prefill_match_epoch = self._prefill_match_epoch
++            req._prefill_match_capped = req.positional_embed_overrides is None
++            req._match_protected_len_none = match_result.cache_protected_len is None
++        return SchedulePolicy._shortest_prefill_work(req)
++
++    def _add_chunked_req(self, adder: PrefillAdder):
++        self.chunked_req.init_next_round_input()
++        adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
++            self.chunked_req,
++            self.waiting_queue,
++            adder.rem_chunk_tokens or 0,
++            self.page_size,
++        )
++        self.chunked_req = adder.add_chunked_req(self.chunked_req)
+     def get_new_batch_prefill(self, running_batch: ScheduleBatch) -> NextBatchPlan:
+         prefill_delayer_single_pass = None
+-        if self.prefill_delayer:
++        if self.prefill_delayer and not (
++            self.waiting_queue
++            or self.chunked_req is not None
++            or self.grammar_manager.has_waiting_grammars()
++            or self.prefill_delayer.attn_dp_enabled
++        ):
++            # The verdict is empty on every rank: skip the all-gather.
++            self.prefill_delayer._curr_state = None
++        elif self.prefill_delayer:
+             # Get max usage across all pools for prefill delay decision
+             max_pool_usage = (
+                 self.pool_stats_observer.get_pool_stats().get_max_pool_usage()
+@@ -4065,9 +4269,13 @@ class Scheduler(
+             running_batch=running_batch,
+         )
+ 
+-        if self.prefill_delayer:
++        if prefill_delayer_single_pass is not None:
+             observed_prefill_bs = prefill_delayer_single_pass.finalize(
+-                actual_prefill_bs=ret.batch_size() if ret is not None else 0
++                actual_prefill_bs=(
++                    ret.batch_size() - len(ret.decoding_reqs or ())
++                    if ret is not None
++                    else 0
++                )
+             )
+             if observed_prefill_bs > 0:
+                 self.max_prefill_bs = self.prefill_bs_tracker.observe_attempt(
+@@ -4081,6 +4289,7 @@ class Scheduler(
+         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+         running_batch: ScheduleBatch,
+     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
++        self._prefill_match_epoch += 1
+         # Check if the grammar is ready in the grammar queue
+         if self.grammar_manager.has_waiting_grammars():
+             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
+@@ -4101,6 +4310,25 @@ class Scheduler(
+             return None, running_batch
+ 
+         running_bs = len(running_batch.reqs)
++        # Do not double-stack ShortPrefillHold when explicit PDI coalescing is armed.
++        if (
++            self.short_prefill_hold is not None
++            and self.prefill_decode_interval == 0
++            and self.chunked_req is None
++        ):
++            is_ready = (
++                (
++                    lambda r: self.tree_cache.check_prefetch_progress(
++                        r.cache_request_handle
++                    )
++                )
++                if self.enable_hicache_storage
++                else None
++            )
++            if self.short_prefill_hold.should_wait(
++                running_bs, self.waiting_queue, self._prefill_work, is_ready=is_ready
++            ):
++                return None, running_batch
+         # Skipped during a chunked prefill: that pass must proceed regardless.
+         if (
+             self.min_free_slots_delayer is not None
+@@ -4110,6 +4338,7 @@ class Scheduler(
+                 num_allocatable_reqs=self.get_num_allocatable_reqs(
+                     running_bs, running_batch=running_batch
+                 ),
++                num_waiting_reqs=len(self.waiting_queue),
+             )
+         ):
+             return None, running_batch
+@@ -4130,6 +4359,7 @@ class Scheduler(
+             self.waiting_queue,
+             running_batch,
+             processed_tokens=self.processed_tokens_counter,
++            match_epoch=self._prefill_match_epoch,
+         )
+ 
+         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
+@@ -4145,6 +4375,104 @@ class Scheduler(
+             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
+             if dynamic_size is not None:
+                 chunked_prefill_size = dynamic_size
++        if (
++            chunked_prefill_size is not None
++            and chunked_prefill_size > _LOGPROB_PREFILL_TOKENS
++            and any(
++                r.return_logprob and 0 <= r.logprob_start_len < len(r.origin_input_ids)
++                for r in (self.chunked_req, *self.waiting_queue)
++                if r
++            )
++        ):
++            # Bound eager input-logprob logits activations regardless of chunked_prefill_size.
++            chunked_prefill_size = _LOGPROB_PREFILL_TOKENS
++        queued_prefill_tokens = (
++            self._queued_prefill_tokens()
++            if (
++                chunked_prefill_size is not None
++                and self.adaptive_chunk_mid_tokens > 0
++                and running_bs >= self.adaptive_chunk_mid_bs
++            )
++            else 0
++        )
++        chunked_prefill_size, backlog_dominated = self._effective_chunked_prefill_size(
++            running_bs, chunked_prefill_size, queued_prefill_tokens
++        )
++        self._last_extend_backlog_dominated = backlog_dominated
++        eff_chunk_cap = chunked_prefill_size
++        rider_max_extend = (
++            envs.SGLANG_MUSE_RIDER_MAX_EXTEND_TOKENS.get()
++            if envs.SGLANG_MUSE_TOKEN_LOCAL_SWA_SP.get()
++            else 0
++        )
++        riders_may_attach = bool(
++            self.verify_riders
++            and self.enable_overlap
++            and running_bs > 0
++            and not running_batch.is_prefill_only
++            and self.model_worker.can_ride(running_batch)
++        )
++        rider_rows = (
++            self.verify_riders * running_bs
++            if riders_may_attach
++            and (
++                rider_max_extend <= 0
++                or chunked_prefill_size is None
++                or chunked_prefill_size <= rider_max_extend
++            )
++            else 0
++        )
++        if (
++            chunked_prefill_size is not None
++            and 0 < rider_rows < chunked_prefill_size
++        ):
++            chunked_prefill_size -= rider_rows
++        lead = (
++            self.short_prefill_hold is not None
++            and self.chunked_req is None
++            and chunked_prefill_size is not None
++            and chunked_prefill_size >= 32768
++            and len(self.waiting_queue) == 1
++            and self.short_prefill_hold.stalls_many(running_bs)
++            and self._lead_piece(self.waiting_queue[0], chunked_prefill_size)
++        )
++        if lead:
++            chunked_prefill_size = lead
++        # Bounded active-chunk yield: yield at most once in a row so short turns
++        # neither starve behind multi-chunk prefills nor crowd out decode.
++        # Above adaptive_chunk_mid_tokens, yield short turns (< 4096); below it,
++        # yield genuinely tiny graph-resident turns (< 2048, fitting verify riders)
++        # only while the active chunked request still has >1 chunk remaining.
++        chunk_rem = (
++            len(self.chunked_req.full_untruncated_fill_ids)
++            - self.chunked_req.prefix_len
++            if self.chunked_req is not None
++            else 0
++        )
++        large_chunk_yield = (
++            self.adaptive_chunk_mid_tokens <= 0
++            or (eff_chunk_cap or 0) > self.adaptive_chunk_mid_tokens
++        )
++        yield_short_cap = (
++            min(chunked_prefill_size, 4096)
++            if (chunked_prefill_size is not None and large_chunk_yield)
++            else min(chunked_prefill_size or 0, 2048)
++        )
++        allow_chunk_yield = (
++            self.short_prefill_hold is not None
++            and self.prefill_decode_interval == 0
++            and self.chunked_req is not None
++            and chunked_prefill_size is not None
++            and self._chunk_yield_streak < 1
++            and (large_chunk_yield or chunk_rem > chunked_prefill_size)
++        )
++        yields = allow_chunk_yield and self.short_prefill_hold.chunk_yields(
++            chunk_rem,
++            chunked_prefill_size,
++            self.waiting_queue,
++            self._prefill_work,
++            short_cap=yield_short_cap,
++        )
+ 
+         # Prefill policy
+         # Get BLOCK_M from the backend for tile-budget admission logic
+@@ -4162,7 +4490,16 @@ class Scheduler(
+             self.new_token_ratio_tracker.current,
+             self.max_prefill_tokens,
+             chunked_prefill_size,
+-            running_bs if self.is_mixed_chunk else 0,
++            (
++                running_bs
++                * (
++                    int(get_spec().speculative_num_draft_tokens or 1)
++                    if self.spec_algorithm.is_dflash()
++                    else 1
++                )
++                if self.is_mixed_chunk
++                else 0
++            ),
+             self.priority_scheduling_preemption_threshold,
+             max_prefill_bs=int(self.max_prefill_bs),
+             max_running_requests=self.max_running_requests,
+@@ -4173,15 +4510,37 @@ class Scheduler(
+             prefill_tile_block_m=prefill_tile_block_m,
+         )
+ 
+-        if self.chunked_req is not None:
+-            self.chunked_req.init_next_round_input()
+-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+-                self.chunked_req,
+-                self.waiting_queue,
+-                adder.rem_chunk_tokens or 0,
+-                self.page_size,
++        continues_prompt = self.chunked_req is not None
++        if self.chunked_req is not None and not yields:
++            self._add_chunked_req(adder)
++            self._chunk_yield_streak = 0
++            if self.chunked_req is not None:
++                adder.reserve_chunked_req_tail(
++                    self.chunked_req,
++                    already_admitted=(self.chunked_req in adder.can_run_list),
++                )
++        elif self.chunked_req is not None and yields:
++            adder.reserve_chunked_req_tail(self.chunked_req, already_admitted=False)
++
++        # Track short-batch CUDA graph cap (leaving room for rider rows) and
++        # per-batch HiCache L2 host-hit load tokens so coalescing neither drops
++        # riders out of prefill graphs nor serializes multi-GB PCIe H2D stalls.
++        short_graph_budget = (
++            self.rider_graph_cap - rider_rows
++            if (
++                riders_may_attach
++                and running_bs > 0
++                and self.rider_graph_cap
++                and self.rider_graph_cap > rider_rows + 256
+             )
+-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
++            else None
++        )
++        batch_extend_tokens = (
++            self.chunked_req.extend_end - self.chunked_req.prefix_len
++            if adder.can_run_list and self.chunked_req in adder.can_run_list
++            else 0
++        )
++        batch_hicache_load_tokens = 0
+ 
+         if self.enable_lora:
+             running_loras = {
+@@ -4200,6 +4559,13 @@ class Scheduler(
+         if mamba_allocator is not None:
+             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+         buffer_pipeline = self.tree_cache.buffer_pipeline
++        tree_mutated = (
++            self.chunked_req is not None
++            or self.enable_hicache_storage
++            or self.enable_lmcache
++            or self.tree_cache.supports_mamba()
++            or self.enable_priority_preemption
++        )
+         # Get requests from the waiting queue to a new prefill batch
+         for req in self.waiting_queue:
+             # A spent pass budget admits no one, even before the first
+@@ -4257,7 +4623,51 @@ class Scheduler(
+                     # marks the staged span below once it is surfaced.
+                     req.host_hit_is_storage = False
+ 
+-            req.init_next_round_input(self.tree_cache)
++            req_work = self._prefill_work(req)
++            if (
++                adder.can_run_list
++                and not continues_prompt
++                and not running_batch.is_empty()
++                and eff_chunk_cap is not None
++                and req_work >= eff_chunk_cap
++            ):
++                break
++            if (
++                short_graph_budget is not None
++                and adder.can_run_list
++                and not continues_prompt
++                and batch_extend_tokens <= short_graph_budget
++                < batch_extend_tokens + req_work
++            ):
++                # Keep coalesced short turns + rider rows inside the prefill CUDA graph.
++                break
++            if (
++                self.hicache_max_load_tokens_per_batch > 0
++                and adder.can_run_list
++                and running_bs >= 8
++                and req.host_hit_length > 0
++                and batch_hicache_load_tokens + req.host_hit_length
++                > self.hicache_max_load_tokens_per_batch
++            ):
++                # Bound per-batch L2 PCIe H2D transfer volume while decoders run.
++                break
++            if yields and req_work >= min(adder.rem_chunk_tokens or 0, yield_short_cap):
++                break
++            reuse_match = (
++                not tree_mutated
++                and getattr(req, "_prefill_match_epoch", -1)
++                == self._prefill_match_epoch
++                and getattr(req, "_prefill_match_capped", False)
++                and not req.is_dllm()
++                and req.session is None
++                and req.positional_embed_overrides is None
++            )
++            if reuse_match:
++                req.init_next_round_input(None)
++                if getattr(req, "_match_protected_len_none", False):
++                    req.kv.cache_protected_len = req.prefix_len
++            else:
++                req.init_next_round_input(self.tree_cache)
+             if self.enable_hicache_storage and (
+                 self._prefetch_after_device_hit_loss(req)
+             ):
+@@ -4267,11 +4677,19 @@ class Scheduler(
+                 req.time_stats.observe_storage_staging_ready(staging_ready)
+                 if not staging_ready:
+                     continue
++            had_host_load = req.needs_host_load_back()
+             res = adder.add_one_req(
+                 req,
+                 has_chunked_req=(self.chunked_req is not None),
+                 truncation_align_size=self.truncation_align_size,
+             )
++            if had_host_load or req.host_loaded_length > 0 or adder.preempt_list:
++                tree_mutated = True
++
++            if adder.can_run_list and adder.can_run_list[-1] is req:
++                batch_extend_tokens += req.extend_end - req.prefix_len
++                if req.host_hit_length > 0:
++                    batch_hicache_load_tokens += req.host_hit_length
+ 
+             if self.enable_lora:
+                 running_loras.add(req.lora_id)
+@@ -4299,6 +4717,13 @@ class Scheduler(
+                         req.kv.mamba_pool_idx = None
+                 break
+ 
++        if yields:
++            if adder.can_run_list:
++                self._chunk_yield_streak += 1
++            else:
++                adder.release_chunked_req_tail()
++                self._add_chunked_req(adder)
++                self._chunk_yield_streak = 0
+         if mamba_allocator is not None:
+             mamba_allocator.alloc_group_end()
+ 
+@@ -4326,7 +4751,7 @@ class Scheduler(
+             assert self.chunked_req is None
+             self.chunked_req = adder.new_chunked_req
+ 
+-        if self.chunked_req is not None:
++        if self.chunked_req in can_run_set:
+             self.chunked_req.inflight_middle_chunks += 1
+ 
+         set_time_batch(can_run_list, "set_forward_entry_time")
+@@ -4343,9 +4768,10 @@ class Scheduler(
+             chunked_req=self.chunked_req,
+         )
+ 
+-        new_batch.contains_last_prefill_chunk = (
+-            self.chunked_req is None or len(can_run_list) != 1
++        new_batch.contains_last_prefill_chunk = any(
++            req is not self.chunked_req for req in can_run_list
+         )
++        self.lead_batch = new_batch if lead else None
+         new_batch.hisparse_coordinator = self.hisparse_coordinator
+ 
+         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
+@@ -4372,11 +4798,53 @@ class Scheduler(
+             ),
+         )
+ 
+-        # Mixed-style chunked prefill
++        # Mixed-style chunked prefill (greedy AND stochastic verification riders).
++        # Also unblock stock --enable-mixed-chunk whenever verify riders do not apply.
++        rider_cap = eff_chunk_cap or self.chunked_prefill_size or 0
++        running_bs_now = running_batch.batch_size()
++        rows = (
++            new_batch.extend_num_tokens + self.verify_riders * running_bs_now
++            if self.verify_riders
++            else 0
++        )
++        rides = (
++            self.verify_riders
++            and self.enable_overlap
++            and running_bs_now > 0
++            and (
++                rider_max_extend <= 0
++                or new_batch.extend_num_tokens <= rider_max_extend
++            )
++            and (
++                new_batch.extend_num_tokens >= 257
++                or running_bs_now >= 4
++                or rows >= 257
++            )
++            and rows <= rider_cap
++            and not (
++                self.rider_graph_cap
++                and new_batch.extend_num_tokens <= self.rider_graph_cap < rows
++            )
++            and new_batch.extend_logprob_start_lens == new_batch.extend_lens
++            and not (
++                (new_batch.return_logprob or running_batch.return_logprob)
++                and not (
++                    new_batch.sampling_info.is_all_greedy
++                    and running_batch.sampling_info.is_all_greedy
++                )
++            )
++            and all(
++                self.model_worker.can_ride(b) for b in (new_batch, running_batch)
++            )
++        )
++        new_batch._uses_verify_riders = False
+         if (
+-            self.is_mixed_chunk
++            (
++                rides
++                or self.is_mixed_chunk
++                and not (new_batch.return_logprob or running_batch.return_logprob)
++            )
+             and not running_batch.is_empty()
+-            and not (new_batch.return_logprob or running_batch.return_logprob)
+             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
+             and new_batch.input_embeds is None
+             # Beam member rows are not supported inside a mixed extend batch.
+@@ -4392,6 +4860,20 @@ class Scheduler(
+             # step, which fits them; a mixed step does not retract them.
+             if not running_batch.is_empty() and running_batch.check_decode_mem():
+                 running_batch.prepare_for_decode()
++                if rides:
++                    new_batch._uses_verify_riders = True
++                    # Snapshot per-side sampling metadata BEFORE mix_with_running()
++                    # mutates new_batch.sampling_info in-place via merge_batch().
++                    new_batch._extend_sampling_info = (
++                        new_batch.sampling_info.copy_for_forward()
++                    )
++                    new_batch._rider_sampling_info = (
++                        running_batch.sampling_info.copy_for_forward()
++                    )
++                    new_batch._rider_spec_top_k = (
++                        getattr(running_batch.spec_info, "max_top_k", 1),
++                        getattr(running_batch.spec_info, "uniform_top_k_value", None),
++                    )
+                 new_batch.mix_with_running(running_batch)
+                 new_batch.decoding_reqs = running_batch.reqs
+                 if not self.enable_overlap and not self.spec_algorithm.is_none():
+@@ -4467,6 +4949,19 @@ class Scheduler(
+             return batch
+ 
+         kv_full_retract_flag = not batch.check_decode_mem()
++        if kv_full_retract_flag and getattr(self, "enable_hierarchical_cache", False):
++            # Fence or drain async HiCache write-backs before triggering decode retraction.
++            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++
++            if (
++                isinstance(self.tree_cache, UnifiedRadixCache)
++                and self.tree_cache.buffer_pipeline is None
++            ):
++                if self.tree_cache._can_fence_write_back_on_streams():
++                    self.tree_cache._fence_write_back_on_streams()
++                else:
++                    self.tree_cache.writing_check(write_back=True)
++                kv_full_retract_flag = not batch.check_decode_mem()
+         if kv_full_retract_flag and finishing_reqs:
+             # The queued result frees the finishing requests' KV at the end of
+             # this step; decode the rest next step instead of retracting them.
+@@ -4655,6 +5150,8 @@ class Scheduler(
+ 
+         # Run forward
+         if self.is_generation:
++            if batch.forward_mode.is_extend() and hasattr(self.model_worker, "prefetch_prompt_history"):
++                self.model_worker.prefetch_prompt_history(batch)
+             if self.enable_overlap:
+                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
+                 # no-ops (ForwardBatch.init_new lazily computes the sum).
+@@ -4678,6 +5175,12 @@ class Scheduler(
+                     # mix_running_indices). Run OUTSIDE isolation so the
+                     # snapshot captures the post-consume state — restoring
+                     # post-forward must not un-consume staging.
++                    if (
++                        self.verify_riders
++                        and getattr(batch, "_uses_verify_riders", False)
++                        and batch.forward_mode.is_mixed()
++                    ):
++                        self.model_worker.draft_riders(batch, self.future_map)
+                     resolve_forward_inputs(batch, self.future_map)
+ 
+                     with self._forward_isolation(batch, overlap=True):
+@@ -5029,7 +5532,10 @@ class Scheduler(
+             return_logprob=batch.return_logprob,
+             return_hidden_states=batch.return_hidden_states,
+         )
+-        self.copy_stream.wait_stream(self.forward_stream)
++        if batch_result.outputs_ready is not None:
++            self.copy_stream.wait_event(batch_result.outputs_ready)
++        else:
++            self.copy_stream.wait_stream(self.forward_stream)
+         with self.copy_stream_ctx:
+             if not self.enable_async_d2h_copy:
+                 copy_fn()
+@@ -5095,6 +5601,49 @@ class Scheduler(
+                 self.process_batch_result_dllm(batch, result)
+             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+                 self.process_batch_result_disagg_prefill(batch, result)
++            elif result.accept_lens is not None and (
++                batch.forward_mode.is_mixed() or getattr(result, "extend_drafts", None)
++            ):
++                tails, ids, acc = (
++                    batch.decoding_reqs or [],
++                    result.next_token_ids,
++                    result.accept_lens,
++                )
++                h, n, prompts = len(batch.reqs) - len(tails), len(tails), batch.copy()
++                prompts.reqs, prompts.decoding_reqs = batch.reqs[:h], None
++                out = tail_out = result.logits_output
++                if batch.return_logprob and n:
++                    out, tail_out = self.model_worker.split_rider_logprobs(out, h, n)
++                self.batch_result_processor.process_batch_result_prefill(
++                    prompts, dataclasses.replace(result, next_token_ids=ids[:h], logits_output=out)
++                )
++                stride = result.speculative_output_stride or self.verify_riders
++                drafted, t = (
++                    [batch.reqs[i] for i in getattr(result, "extend_drafts", ())],
++                    h + n * stride,
++                )
++                for reqs, part_ids, lens, width, own in (
++                    (tails, ids[h:t], acc[:n], stride, 1),
++                    (drafted, ids[t:], acc[n:], None, 0),
++                ):
++                    if reqs:
++                        part = batch.copy()
++                        part.reqs = reqs
++                        part.return_logprob = any(r.return_logprob for r in reqs)
++                        self.batch_result_processor.process_batch_result_decode(
++                            part,
++                            dataclasses.replace(
++                                result,
++                                next_token_ids=part_ids,
++                                accept_lens=lens,
++                                speculative_output_stride=width,
++                                speculative_num_draft_tokens=self.verify_riders
++                                if own
++                                else len(part_ids) // len(reqs),
++                                num_non_draft_tokens_per_req=own,
++                                logits_output=tail_out,
++                            ),
++                        )
+             else:
+                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+         elif batch.forward_mode.is_prebuilt():
+@@ -5400,6 +5949,9 @@ class Scheduler(
+                         # storage writes still hold host staging
+                         # (buffer-mode unified tree only).
+                         idle &= tc.buffer_pipeline.is_idle()
++                if idle and hasattr(tc, "wait_fenced_writes"):
++                    # Waited, not polled, so every rank agrees on idle.
++                    tc.wait_fenced_writes()
+             elif self.enable_lmcache:
+                 idle &= not self.tree_cache.has_pending_cache_operations()
+ 
+@@ -5531,6 +6083,7 @@ class Scheduler(
+                 self.draft_worker.clear_cache_pool()
+ 
+             if empty_cache:
++                self.tp_worker.model_runner.eager_tokens_cached = 0
+                 current_platform.empty_cache()
+             # Per-DP-group leader logs once: ranks within a DP group are
+             # state-synchronous, but DP groups may diverge.
+@@ -6301,7 +6854,10 @@ def configure_scheduler_process(
+     # Set cpu affinity to this gpu process
+     if envs.SGLANG_SET_CPU_AFFINITY.get():
+         set_gpu_proc_affinity(gpu_id)
+-    if not envs.SGLANG_NUMA_BIND_V2.get():
++    if (
++        not envs.SGLANG_NUMA_BIND_V2.get()
++        or os.environ.get("_SGLANG_NUMA_SUBPROC_BOUND") != "1"
++    ):
+         numa_node = get_numa_node_if_available(server_args, gpu_id)
+         if numa_node is not None:
+             numa_bind_to_node(numa_node)
+@@ -6360,6 +6916,11 @@ def run_scheduler_process(
+     scheduler = None
+     try:
+         scheduler = Scheduler(server_args, port_args)
++        # CUDA IPC cannot export expandable (VMM) memory: enable after startup exports.
++        if envs.SGLANG_ENABLE_SERVING_EXPANDABLE_SEGMENTS.get():
++            torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
++            s = torch._C._accelerator_getAllocatorSettings()
++            logger.info(f"Serving expandable segments: on ({s!r})")
+ 
+         # Send initialization info back to the parent process
+         pipe_writer.send(scheduler.get_init_info())
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index ca3453f966..bc8b3b92ff 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -280,6 +280,8 @@ class ReqState:
+ 
+     dispatched: bool = False
+     abort_sent: bool = False
++    # obj.input_ids was dropped after dispatch so GC does not scan 0.5-1M-token lists.
++    prompt_released: bool = False
+ 
+     # Prevent duplicate releases after completion or ownership transfer.
+     lora_released: bool = False
+@@ -898,6 +900,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         request: Optional[fastapi.Request] = None,
+     ):
+         self.auto_create_handle_loop()
++        self._serving.set()
+ 
+         # Normalize the request
+         obj.normalize_batch_and_arguments()
+@@ -948,6 +951,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     if obj.return_prompt_token_ids:
+                         state.prompt_token_ids = list(tokenized_obj.input_ids)
+                     await self._send_one_request(tokenized_obj)
++                    if (
++                        isinstance(obj, GenerateReqInput)
++                        and obj.input_ids is not None
++                        and not self._reads_input_ids_late()
++                    ):
++                        obj.input_ids = None
++                        state.prompt_released = True
+                     async for response in self._wait_one_response(obj, request):
+                         yield response
+                 else:
+@@ -1064,6 +1074,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
+                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
+                 token_type_ids = None
++            elif (
++                not is_cross_encoder
++                and input_format == InputFormat.SINGLE_STRING
++                and envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
++            ):
++                from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
++                    encode_rendered_prompt,
++                )
++
++                input_ids = [encode_rendered_prompt(self.tokenizer, tokenizer_input[0])]
++                token_type_ids = None
+             else:
+                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
+                 input_ids = encoded["input_ids"]
+@@ -2461,6 +2482,49 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         self.asyncio_tasks.add(
+             loop.create_task(print_exception_wrapper(self.sigterm_watchdog))
+         )
++        self._serving = asyncio.Event()
++        if (
++            envs.SGLANG_TOKENIZER_POLL_WHILE_SERVING.get()
++            and get_serving().tokenizer_worker_num == 1
++        ):
++            self.asyncio_tasks.add(
++                loop.create_task(print_exception_wrapper(self._poll_while_serving))
++            )
++
++    def _reads_input_ids_late(self) -> bool:
++        _, skip_names, _ = self.request_logger.metadata
++        logs_input_ids = self.request_logger.log_requests and "input_ids" not in (
++            skip_names or ()
++        )
++        return (
++            logs_input_ids
++            or self.request_metrics_exporter_manager.exporter_enabled()
++            or bool(self.dump_requests_folder)
++            or bool(self.crash_dump_folder)
++        )
++
++    async def _poll_while_serving(self):
++        # Busy-poll only at very low per-worker concurrency (<= 2 active
++        # requests) where epoll wakeup latency dominates single-stream ITL.
++        # Above 2 active streams per worker (e.g. --tokenizer-worker-num 4),
++        # the event loop is already continuously active on ZMQ/HTTP I/O.
++        while True:
++            await self._serving.wait()
++            self._serving.clear()
++            idle_since = None
++            while idle_since is None or time.monotonic() - idle_since < 1.0:
++                active = len(self.rid_to_state)
++                if active > 2:
++                    break
++                await asyncio.sleep(0)
++                active = len(self.rid_to_state)
++                if 0 < active <= 2 or self._serving.is_set():
++                    self._serving.clear()
++                    idle_since = None
++                elif active > 2:
++                    break
++                elif idle_since is None:
++                    idle_since = time.monotonic()
+ 
+     async def handle_loop(self):
+         """The event loop that handles requests"""
+@@ -2787,9 +2851,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+ 
+             if self.enable_metrics and state.obj.log_metrics:
+                 self.collect_metrics(state, recv_obj, i)
+-            if self.dump_requests_folder and state.finished and state.obj.log_metrics:
++            dumpable = (
++                state.finished
++                and state.obj.log_metrics
++                and not state.prompt_released
++            )
++            if self.dump_requests_folder and dumpable:
+                 self.dump_requests(state, out_dict)
+-            if self.crash_dump_folder and state.finished and state.obj.log_metrics:
++            if self.crash_dump_folder and dumpable:
+                 self.record_request_for_crash_dump(state, out_dict)
+ 
+         # handle_loop awaits next recv immediately
+@@ -3418,7 +3487,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             # Add unfinished requests from rid_to_state
+             unfinished_requests = []
+             for rid, state in self.rid_to_state.items():
+-                if not state.finished:
++                if not state.finished and not state.prompt_released:
+                     state.time_stats.set_finished_time()
+                     unfinished_requests.append(
+                         (
+diff --git a/python/sglang/srt/utils/json_response.py b/python/sglang/srt/utils/json_response.py
+index 398fdc9652..594b425e8e 100644
+--- a/python/sglang/srt/utils/json_response.py
++++ b/python/sglang/srt/utils/json_response.py
+@@ -17,6 +17,39 @@ def dumps_json(content: Any) -> bytes:
+     return orjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+ 
+ 
++class CumulativeStreamEncoder:
++    """Cache serialized meta_info lists that repeat unchanged across cumulative SSE chunks."""
++
++    _REPEATED_KEYS = (
++        "input_token_logprobs",
++        "input_top_logprobs",
++        "input_token_ids_logprobs",
++    )
++
++    def __init__(self) -> None:
++        self._encoded: dict[str, tuple[list, int, Any]] = {}
++
++    def dumps(self, out: Any) -> bytes:
++        meta = out.get("meta_info") if isinstance(out, dict) else None
++        if not isinstance(meta, dict) or not hasattr(orjson, "Fragment"):
++            return dumps_json(out)
++        reused = {}
++        for key in self._REPEATED_KEYS:
++            value = meta.get(key)
++            if isinstance(value, list) and value:
++                hit = self._encoded.get(key)
++                if hit is None or hit[0] is not value or hit[1] != len(value):
++                    hit = self._encoded[key] = (
++                        value,
++                        len(value),
++                        orjson.Fragment(dumps_json(value)),
++                    )
++                reused[key] = hit[2]
++        if not reused:
++            return dumps_json(out)
++        return dumps_json({**out, "meta_info": {**meta, **reused}})
++
++
+ class SGLangORJSONResponse(Response):
+     """ORJSON response with SGLang-specific serialization options."""
+ 
+diff --git a/python/sglang/srt/utils/request_logger.py b/python/sglang/srt/utils/request_logger.py
+index 2976eded2a..9e10bcc048 100644
+--- a/python/sglang/srt/utils/request_logger.py
++++ b/python/sglang/srt/utils/request_logger.py
+@@ -14,6 +14,7 @@
+ from __future__ import annotations
+ 
+ import dataclasses
++from array import array
+ import logging
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
+ 
+@@ -124,7 +125,7 @@ class RequestLogger:
+             and obj.input_ids is not None
+             and tokenizer is not None
+         ):
+-            if obj.input_ids and isinstance(obj.input_ids[0], list):
++            if obj.input_ids and isinstance(obj.input_ids[0], (list, array)):
+                 # Prefill node warmup while PD disaggregated.
+                 decoded = [
+                     tokenizer.decode(_input_ids, skip_special_tokens=False)
+@@ -281,7 +282,7 @@ def _dataclass_to_string_truncated(
+             return f"{repr(data[:half_length])} ... {repr(data[-half_length:])}"
+         else:
+             return f"{repr(data)}"
+-    elif isinstance(data, (list, tuple)):
++    elif isinstance(data, (list, tuple, array)):
+         if len(data) > max_length:
+             half_length = max_length // 2
+             return (
+@@ -323,7 +324,7 @@ def _transform_data_for_logging(
+             half_length = max_length // 2
+             return data[:half_length] + "..." + data[-half_length:]
+         return data
+-    elif isinstance(data, (list, tuple)):
++    elif isinstance(data, (list, tuple, array)):
+         if len(data) > max_length:
+             half_length = max_length // 2
+             return (

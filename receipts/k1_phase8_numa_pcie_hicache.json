@@ -1,0 +1,604 @@
+{
+  "suite": "phase8_numa_pcie_hicache",
+  "gpu": "NVIDIA H200",
+  "torch": "2.14.1+cu130",
+  "cuda": "13.0",
+  "node_numa_pcie_diag": {
+    "host": {
+      "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+      "machine": "x86_64",
+      "cpu_count": 96,
+      "allowed_cpus": 96,
+      "numactl_path": "/usr/bin/numactl",
+      "libnuma": "libnuma.so.1",
+      "probe_mbind_preferred": {
+        "ok": false,
+        "errno": 1,
+        "strerror": "Operation not permitted"
+      },
+      "probe_set_mempolicy_preferred": {
+        "ok": false,
+        "errno": 1,
+        "strerror": "Operation not permitted"
+      },
+      "numa_nodes": {
+        "0": {
+          "cpulist": "0-23",
+          "num_cpus": 24,
+          "mem_gib": {
+            "MemTotal": 503.45,
+            "MemFree": 84.83,
+            "MemUsed": 418.62,
+            "FilePages": 370.83,
+            "AnonPages": 38.61,
+            "AnonHugePages": 0.03
+          }
+        },
+        "1": {
+          "cpulist": "24-47",
+          "num_cpus": 24,
+          "mem_gib": {
+            "MemTotal": 503.99,
+            "MemFree": 112.84,
+            "MemUsed": 391.15,
+            "FilePages": 363.41,
+            "AnonPages": 20.47,
+            "AnonHugePages": 0.01
+          }
+        },
+        "2": {
+          "cpulist": "48-71",
+          "num_cpus": 24,
+          "mem_gib": {
+            "MemTotal": 503.99,
+            "MemFree": 21.79,
+            "MemUsed": 482.2,
+            "FilePages": 463.69,
+            "AnonPages": 10.49,
+            "AnonHugePages": 0.0
+          }
+        },
+        "3": {
+          "cpulist": "72-95",
+          "num_cpus": 24,
+          "mem_gib": {
+            "MemTotal": 503.94,
+            "MemFree": 3.36,
+            "MemUsed": 500.59,
+            "FilePages": 474.77,
+            "AnonPages": 17.09,
+            "AnonHugePages": 0.0
+          }
+        }
+      },
+      "thp": {
+        "enabled": "always [madvise] never",
+        "defrag": "always defer defer+madvise [madvise] never",
+        "shmem_enabled": "always within_size advise [never] deny force"
+      },
+      "hugepages": {
+        "MemAvailable": "1514847156 kB",
+        "AnonHugePages": "45056 kB",
+        "HugePages_Total": "0",
+        "HugePages_Free": "0",
+        "HugePages_Rsvd": "0",
+        "HugePages_Surp": "0",
+        "Hugepagesize": "2048 kB"
+      },
+      "iommu_groups": 0,
+      "iommu_cmdline": [
+        "intel_iommu=on",
+        "iommu=pt"
+      ],
+      "dev_shm_gib": 116.42,
+      "rlimit_nofile": [
+        1024,
+        524288
+      ],
+      "rlimit_memlock": [
+        8388608,
+        8388608
+      ],
+      "sysctls": {
+        "net.core.rmem_max": null,
+        "net.core.wmem_max": null,
+        "net.core.somaxconn": "4096",
+        "vm.max_map_count": "1048576",
+        "vm.swappiness": "60",
+        "kernel.numa_balancing": "1"
+      },
+      "granian_http2_params": [
+        "adaptive_window",
+        "initial_connection_window_size",
+        "initial_stream_window_size",
+        "keep_alive_interval",
+        "keep_alive_timeout",
+        "max_concurrent_streams",
+        "max_frame_size",
+        "max_headers_size",
+        "max_send_buffer_size"
+      ],
+      "env": {}
+    },
+    "torch": {
+      "version": "2.14.1+cu130",
+      "cuda_version": "13.0",
+      "nccl_version": [
+        2,
+        30,
+        7
+      ]
+    },
+    "gpus": [
+      {
+        "gpu": 0,
+        "name": "NVIDIA H200",
+        "bdf": "0000:db:00.0",
+        "sysfs_numa_node": 3,
+        "nvml_numa_nodes": [
+          3
+        ],
+        "local_cpulist": "72-95",
+        "cur_link_speed": "32.0 GT/s PCIe",
+        "cur_link_width": "16",
+        "max_link_speed": "32.0 GT/s PCIe",
+        "max_link_width": "16",
+        "max_payload": null,
+        "max_read_req": null
+      }
+    ],
+    "pcie_bench": {
+      "single_gpu": [
+        {
+          "gpu": 0,
+          "local_numa": 3,
+          "remote_numa": null,
+          "size_mb": 64,
+          "modes": {
+            "torch_pin_memory_4k": {
+              "h2d_1s_gbps": 13.22,
+              "d2h_1s_gbps": 54.94,
+              "smaps": {
+                "vma_range": "7d2b28000000-7d2b2c000000",
+                "Size": "65536 kB",
+                "KernelPageSize": "4 kB",
+                "Rss": "65536 kB",
+                "AnonHugePages": "0 kB",
+                "VmFlags": "rd wr sh mr mw me ms sd",
+                "numa_maps": "7d2b28000000 default file=/dev/zero\\040(deleted) dirty=16384 active=0 N3=16384 kernelpagesize_kB=4"
+              }
+            },
+            "mmap_local_4k": {
+              "mbind_ok": false,
+              "mbind_errno": 1,
+              "h2d_1s_gbps": 55.2,
+              "d2h_1s_gbps": 55.04,
+              "h2d_2s_gbps": 55.03,
+              "d2h_2s_gbps": 54.91,
+              "anon_huge_pages": "0 kB",
+              "numa_maps": "7d285fe00000 default anon=16384 dirty=16384 active=0 N3=16384 kernelpagesize_kB=4"
+            },
+            "mmap_local_thp_2mb": {
+              "mbind_ok": false,
+              "mbind_errno": 1,
+              "h2d_1s_gbps": 55.29,
+              "d2h_1s_gbps": 55.23,
+              "h2d_2s_gbps": 55.14,
+              "d2h_2s_gbps": 55.11,
+              "anon_huge_pages": "65536 kB",
+              "numa_maps": "7d285fe00000 default anon=16384 dirty=16384 active=0 N3=16384 kernelpagesize_kB=4"
+            }
+          }
+        }
+      ],
+      "all_gpu_simultaneous": {
+        "n_gpus": 1,
+        "size_mb_per_gpu": 64
+      }
+    },
+    "elapsed_s": 2.15
+  },
+  "v4_baseline": {
+    "variant": "v4_baseline",
+    "staging_mb": 32,
+    "h2d_stream_priority": 0,
+    "alloc_mmap_128mb_probe": {
+      "aligned_2mb": true,
+      "smaps": {
+        "vma": "7f9526000000-7f952e000000",
+        "Size": "131072 kB",
+        "KernelPageSize": "4 kB",
+        "Rss": "131072 kB",
+        "AnonHugePages": "0 kB",
+        "VmFlags": "rd wr sh mr mw me ms sd"
+      }
+    },
+    "all_parity_ok": true,
+    "parity_results": [
+      {
+        "case": "pg1_contig_full8L_4K",
+        "page_size": 1,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      },
+      {
+        "case": "pg1_frag_16L_2K",
+        "page_size": 1,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      },
+      {
+        "case": "pg64_contig_full8L_8K",
+        "page_size": 64,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      },
+      {
+        "case": "pg64_frag_swa54L_4K",
+        "page_size": 64,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      }
+    ],
+    "pcie_bench_rows": [
+      {
+        "case": "full8L_64K",
+        "host_mode": "pin4k",
+        "page_size": 1,
+        "layers": 8,
+        "tokens": 65536,
+        "total_mb": 134.22,
+        "staging_mb": 32,
+        "h2d_staged_ms": 149.6,
+        "h2d_staged_gbps": 0.9,
+        "h2d_direct_gbps": 41.75,
+        "h2d_staged_vs_direct_x": 0.021,
+        "d2h_staged_ms": 125.371,
+        "d2h_staged_gbps": 1.07,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "full8L_64K",
+        "host_mode": "mmap",
+        "page_size": 1,
+        "layers": 8,
+        "tokens": 65536,
+        "total_mb": 134.22,
+        "staging_mb": 32,
+        "h2d_staged_ms": 123.571,
+        "h2d_staged_gbps": 1.09,
+        "h2d_direct_gbps": 41.51,
+        "h2d_staged_vs_direct_x": 0.026,
+        "d2h_staged_ms": 137.816,
+        "d2h_staged_gbps": 0.97,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "full8L_64K",
+        "host_mode": "pin4k",
+        "page_size": 64,
+        "layers": 8,
+        "tokens": 65536,
+        "total_mb": 134.22,
+        "staging_mb": 32,
+        "h2d_staged_ms": 2.985,
+        "h2d_staged_gbps": 44.96,
+        "h2d_direct_gbps": 42.59,
+        "h2d_staged_vs_direct_x": 1.056,
+        "d2h_staged_ms": 2.57,
+        "d2h_staged_gbps": 52.22,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "full8L_64K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 8,
+        "tokens": 65536,
+        "total_mb": 134.22,
+        "staging_mb": 32,
+        "h2d_staged_ms": 2.989,
+        "h2d_staged_gbps": 44.9,
+        "h2d_direct_gbps": 42.38,
+        "h2d_staged_vs_direct_x": 1.059,
+        "d2h_staged_ms": 2.566,
+        "d2h_staged_gbps": 52.3,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "full8L_128K",
+        "host_mode": "pin4k",
+        "page_size": 64,
+        "layers": 8,
+        "tokens": 131072,
+        "total_mb": 268.44,
+        "staging_mb": 32,
+        "h2d_staged_ms": 5.98,
+        "h2d_staged_gbps": 44.89,
+        "h2d_direct_gbps": 42.09,
+        "h2d_staged_vs_direct_x": 1.067,
+        "d2h_staged_ms": 5.148,
+        "d2h_staged_gbps": 52.14,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "full8L_128K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 8,
+        "tokens": 131072,
+        "total_mb": 268.44,
+        "staging_mb": 32,
+        "h2d_staged_ms": 5.99,
+        "h2d_staged_gbps": 44.81,
+        "h2d_direct_gbps": 42.08,
+        "h2d_staged_vs_direct_x": 1.065,
+        "d2h_staged_ms": 5.126,
+        "d2h_staged_gbps": 52.36,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "swa54L_16K",
+        "host_mode": "pin4k",
+        "page_size": 1,
+        "layers": 54,
+        "tokens": 16384,
+        "total_mb": 226.49,
+        "staging_mb": 32,
+        "h2d_staged_ms": 5.044,
+        "h2d_staged_gbps": 44.9,
+        "h2d_direct_gbps": 42.3,
+        "h2d_staged_vs_direct_x": 1.062,
+        "d2h_staged_ms": 4.34,
+        "d2h_staged_gbps": 52.19,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "swa54L_16K",
+        "host_mode": "mmap",
+        "page_size": 1,
+        "layers": 54,
+        "tokens": 16384,
+        "total_mb": 226.49,
+        "staging_mb": 32,
+        "h2d_staged_ms": 5.044,
+        "h2d_staged_gbps": 44.91,
+        "h2d_direct_gbps": 41.99,
+        "h2d_staged_vs_direct_x": 1.069,
+        "d2h_staged_ms": 4.333,
+        "d2h_staged_gbps": 52.28,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "swa54L_16K",
+        "host_mode": "pin4k",
+        "page_size": 64,
+        "layers": 54,
+        "tokens": 16384,
+        "total_mb": 226.49,
+        "staging_mb": 32,
+        "h2d_staged_ms": 5.042,
+        "h2d_staged_gbps": 44.92,
+        "h2d_direct_gbps": 42.43,
+        "h2d_staged_vs_direct_x": 1.059,
+        "d2h_staged_ms": 4.341,
+        "d2h_staged_gbps": 52.17,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "swa54L_16K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 54,
+        "tokens": 16384,
+        "total_mb": 226.49,
+        "staging_mb": 32,
+        "h2d_staged_ms": 5.047,
+        "h2d_staged_gbps": 44.88,
+        "h2d_direct_gbps": 42.11,
+        "h2d_staged_vs_direct_x": 1.066,
+        "d2h_staged_ms": 4.322,
+        "d2h_staged_gbps": 52.41,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "swa54L_32K",
+        "host_mode": "pin4k",
+        "page_size": 64,
+        "layers": 54,
+        "tokens": 32768,
+        "total_mb": 452.98,
+        "staging_mb": 32,
+        "h2d_staged_ms": 10.067,
+        "h2d_staged_gbps": 45.0,
+        "h2d_direct_gbps": 41.77,
+        "h2d_staged_vs_direct_x": 1.077,
+        "d2h_staged_ms": 8.69,
+        "d2h_staged_gbps": 52.13,
+        "anon_huge_pages": "0 kB"
+      },
+      {
+        "case": "swa54L_32K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 54,
+        "tokens": 32768,
+        "total_mb": 452.98,
+        "staging_mb": 32,
+        "h2d_staged_ms": 10.096,
+        "h2d_staged_gbps": 44.87,
+        "h2d_direct_gbps": 42.05,
+        "h2d_staged_vs_direct_x": 1.067,
+        "d2h_staged_ms": 8.646,
+        "d2h_staged_gbps": 52.39,
+        "anon_huge_pages": "0 kB"
+      }
+    ]
+  },
+  "combined_system_numa": {
+    "variant": "combined_system_numa",
+    "staging_mb": 64,
+    "h2d_stream_priority": -1,
+    "alloc_mmap_128mb_probe": {
+      "aligned_2mb": true,
+      "smaps": {
+        "vma": "7ea777e00000-7ea77fe00000",
+        "Size": "131072 kB",
+        "KernelPageSize": "4 kB",
+        "Rss": "131072 kB",
+        "AnonHugePages": "131072 kB",
+        "VmFlags": "rd wr mr mw me dc ac sd hg"
+      }
+    },
+    "all_parity_ok": true,
+    "parity_results": [
+      {
+        "case": "pg1_contig_full8L_4K",
+        "page_size": 1,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      },
+      {
+        "case": "pg1_frag_16L_2K",
+        "page_size": 1,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      },
+      {
+        "case": "pg64_contig_full8L_8K",
+        "page_size": 64,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      },
+      {
+        "case": "pg64_frag_swa54L_4K",
+        "page_size": 64,
+        "passed": true,
+        "d2h_eq": true,
+        "d2h_canary": true,
+        "h2d_eq": true,
+        "h2d_canary": true
+      }
+    ],
+    "pcie_bench_rows": [
+      {
+        "case": "full8L_64K",
+        "host_mode": "mmap",
+        "page_size": 1,
+        "layers": 8,
+        "tokens": 65536,
+        "total_mb": 134.22,
+        "staging_mb": 64,
+        "h2d_staged_ms": 126.28,
+        "h2d_staged_gbps": 1.06,
+        "h2d_direct_gbps": 41.77,
+        "h2d_staged_vs_direct_x": 0.025,
+        "d2h_staged_ms": 113.275,
+        "d2h_staged_gbps": 1.18,
+        "anon_huge_pages": "67584 kB"
+      },
+      {
+        "case": "full8L_64K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 8,
+        "tokens": 65536,
+        "total_mb": 134.22,
+        "staging_mb": 64,
+        "h2d_staged_ms": 2.741,
+        "h2d_staged_gbps": 48.97,
+        "h2d_direct_gbps": 43.33,
+        "h2d_staged_vs_direct_x": 1.13,
+        "d2h_staged_ms": 2.528,
+        "d2h_staged_gbps": 53.09,
+        "anon_huge_pages": "67584 kB"
+      },
+      {
+        "case": "full8L_128K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 8,
+        "tokens": 131072,
+        "total_mb": 268.44,
+        "staging_mb": 64,
+        "h2d_staged_ms": 5.483,
+        "h2d_staged_gbps": 48.96,
+        "h2d_direct_gbps": 42.83,
+        "h2d_staged_vs_direct_x": 1.143,
+        "d2h_staged_ms": 5.05,
+        "d2h_staged_gbps": 53.15,
+        "anon_huge_pages": "133120 kB"
+      },
+      {
+        "case": "swa54L_16K",
+        "host_mode": "mmap",
+        "page_size": 1,
+        "layers": 54,
+        "tokens": 16384,
+        "total_mb": 226.49,
+        "staging_mb": 64,
+        "h2d_staged_ms": 4.563,
+        "h2d_staged_gbps": 49.64,
+        "h2d_direct_gbps": 42.64,
+        "h2d_staged_vs_direct_x": 1.164,
+        "d2h_staged_ms": 4.276,
+        "d2h_staged_gbps": 52.97,
+        "anon_huge_pages": "112640 kB"
+      },
+      {
+        "case": "swa54L_16K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 54,
+        "tokens": 16384,
+        "total_mb": 226.49,
+        "staging_mb": 64,
+        "h2d_staged_ms": 4.625,
+        "h2d_staged_gbps": 48.97,
+        "h2d_direct_gbps": 42.32,
+        "h2d_staged_vs_direct_x": 1.157,
+        "d2h_staged_ms": 4.273,
+        "d2h_staged_gbps": 53.0,
+        "anon_huge_pages": "112640 kB"
+      },
+      {
+        "case": "swa54L_32K",
+        "host_mode": "mmap",
+        "page_size": 64,
+        "layers": 54,
+        "tokens": 32768,
+        "total_mb": 452.98,
+        "staging_mb": 64,
+        "h2d_staged_ms": 9.251,
+        "h2d_staged_gbps": 48.96,
+        "h2d_direct_gbps": 42.43,
+        "h2d_staged_vs_direct_x": 1.154,
+        "d2h_staged_ms": 8.532,
+        "d2h_staged_gbps": 53.09,
+        "anon_huge_pages": "223232 kB"
+      }
+    ]
+  },
+  "sha256": "df54b0046497c8cb"
+}

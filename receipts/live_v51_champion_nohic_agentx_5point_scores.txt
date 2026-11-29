@@ -1,0 +1,150 @@
+=== EXACT 5-POINT ALL-MEASURED AGENTX SCORE :: STOCK A ===
+{
+  "score": 4.0945347114335515,
+  "mode": "all",
+  "violated": [],
+  "points": [
+    {
+      "users": 1,
+      "i_stock": 146.19883040935673,
+      "x_stock": 1998.6,
+      "x_read": 9076.980688664305,
+      "ratio": 4.5416695129912465,
+      "how": "interp(u8-u16)"
+    },
+    {
+      "users": 8,
+      "i_stock": 56.02240896358543,
+      "x_stock": 4987.2,
+      "x_read": 27955.8,
+      "ratio": 5.60551010587103,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 16,
+      "i_stock": 40.06410256410256,
+      "x_stock": 6746.0,
+      "x_read": 27955.8,
+      "ratio": 4.144055736732879,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 32,
+      "i_stock": 29.334115576415368,
+      "x_stock": 7817.0,
+      "x_read": 27955.8,
+      "ratio": 3.5762824613022897,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 48,
+      "i_stock": 30.873726458783576,
+      "x_stock": 9165.1,
+      "x_read": 27955.8,
+      "ratio": 3.050244950955254,
+      "how": "clamp_lo(u48)"
+    }
+  ],
+  "s_all": 4.0945347114335515,
+  "s_excl": 4.0945347114335515
+}
+=== EXACT 5-POINT ALL-MEASURED AGENTX SCORE :: STOCK B ===
+{
+  "score": 4.041029532511065,
+  "mode": "all",
+  "violated": [],
+  "points": [
+    {
+      "users": 1,
+      "i_stock": 146.19883040935673,
+      "x_stock": 1957.8,
+      "x_read": 9076.980688664305,
+      "ratio": 4.636316625122232,
+      "how": "interp(u8-u16)"
+    },
+    {
+      "users": 8,
+      "i_stock": 62.53908692933083,
+      "x_stock": 4943.8,
+      "x_read": 26099.498267043844,
+      "ratio": 5.279238291808698,
+      "how": "interp(u32-u48)"
+    },
+    {
+      "users": 16,
+      "i_stock": 42.5531914893617,
+      "x_stock": 6773.7,
+      "x_read": 27955.8,
+      "ratio": 4.127109260817574,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 32,
+      "i_stock": 31.25,
+      "x_stock": 7959.8,
+      "x_read": 27955.8,
+      "ratio": 3.5121234201864366,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 48,
+      "i_stock": 29.368575624082233,
+      "x_stock": 9203.9,
+      "x_read": 27955.8,
+      "ratio": 3.0373863253620748,
+      "how": "clamp_lo(u48)"
+    }
+  ],
+  "s_all": 4.041029532511065,
+  "s_excl": 4.041029532511065
+}
+=== EXACT 5-POINT ALL-MEASURED AGENTX SCORE :: STOCK C ===
+{
+  "score": 4.076397242300128,
+  "mode": "all",
+  "violated": [],
+  "points": [
+    {
+      "users": 1,
+      "i_stock": 146.19883040935673,
+      "x_stock": 1978.0948106701053,
+      "x_read": 9076.980688664305,
+      "ratio": 4.58874905272582,
+      "how": "interp(u8-u16)"
+    },
+    {
+      "users": 8,
+      "i_stock": 59.19113366175877,
+      "x_stock": 4965.452583602022,
+      "x_read": 27301.91331480899,
+      "ratio": 5.498373583300584,
+      "how": "interp(u32-u48)"
+    },
+    {
+      "users": 16,
+      "i_stock": 41.28989498969068,
+      "x_stock": 6759.835811615545,
+      "x_read": 27955.8,
+      "ratio": 4.135573818518352,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 32,
+      "i_stock": 30.276907235762707,
+      "x_stock": 7888.076863215774,
+      "x_read": 27955.8,
+      "ratio": 3.544057757647548,
+      "how": "clamp_lo(u48)"
+    },
+    {
+      "users": 48,
+      "i_stock": 30.111748044608998,
+      "x_stock": 9184.479511110034,
+      "x_read": 27955.8,
+      "ratio": 3.0438088479791565,
+      "how": "clamp_lo(u48)"
+    }
+  ],
+  "s_all": 4.076397242300128,
+  "s_excl": 4.076397242300128
+}

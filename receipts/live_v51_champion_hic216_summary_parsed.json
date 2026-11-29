@@ -1,0 +1,55 @@
+{
+  "points": [
+    {
+      "path": "/data/runs/v51_champion_hic216/c16/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 581,
+      "requests_err": 0,
+      "requests_warmup_dropped": 177,
+      "error_rate": 0.0,
+      "duration_s": 899.8,
+      "tok_s_per_gpu": 10214.5,
+      "itl_p90_ms": 7.83,
+      "interactivity_p90": 127.71,
+      "ttft_p90_s": 0.783,
+      "mean_isl": 125499.7,
+      "mean_osl": 1049.2,
+      "users": 16
+    },
+    {
+      "path": "/data/runs/v51_champion_hic216/c32/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 1475,
+      "requests_err": 0,
+      "requests_warmup_dropped": 354,
+      "error_rate": 0.0,
+      "duration_s": 920.9,
+      "tok_s_per_gpu": 24104.7,
+      "itl_p90_ms": 14.51,
+      "interactivity_p90": 68.9,
+      "ttft_p90_s": 1.05,
+      "mean_isl": 119475.2,
+      "mean_osl": 924.7,
+      "users": 32
+    },
+    {
+      "path": "/data/runs/v51_champion_hic216/c48/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 1658,
+      "requests_err": 1,
+      "requests_warmup_dropped": 531,
+      "error_rate": 0.0006027727546714888,
+      "duration_s": 919.9,
+      "tok_s_per_gpu": 27955.8,
+      "itl_p90_ms": 17.39,
+      "interactivity_p90": 57.51,
+      "ttft_p90_s": 4.762,
+      "mean_isl": 123200.1,
+      "mean_osl": 888.6,
+      "users": 48
+    }
+  ]
+}

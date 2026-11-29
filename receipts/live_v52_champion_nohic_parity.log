@@ -1,0 +1,45 @@
+=== test_lossless_parity_serving.py | url=http://127.0.0.1:30000 | model=meta-models/Muse-Spark-Open-816B-A42B-NVFP4 | max_model_len=1,048,576 | baseline=YES ===
+
+=== [Suite A] Deterministic Greedy (T=0.0) Multi-Turn + Top-20 Logprob KL ===
+  [PASS] coding_multiturn:0           | exact=False prefix=0.422 pre_kl=0.0 dec_kl=0.007114 top1=0.9766 | ttft=404.99ms
+  [PASS] coding_multiturn:1           | exact=False prefix=0.047 pre_kl=0.0 dec_kl=0.006683 top1=0.9766 | ttft=46.63ms
+  [PASS] coding_multiturn:2           | exact=False prefix=0.492 pre_kl=0.0 dec_kl=0.007685 top1=0.9766 | ttft=78.31ms
+  [PASS] math_reasoning_multiturn:0   | exact=False prefix=0.328 pre_kl=0.0 dec_kl=0.00861 top1=0.9922 | ttft=44.5ms
+  [PASS] math_reasoning_multiturn:1   | exact=False prefix=0.133 pre_kl=0.0 dec_kl=0.00434 top1=1.0 | ttft=40.0ms
+  [PASS] json_structured_multiturn:0  | exact=False prefix=0.422 pre_kl=0.0 dec_kl=0.00561 top1=0.9688 | ttft=49.64ms
+  [PASS] json_structured_multiturn:1  | exact=False prefix=0.328 pre_kl=0.0 dec_kl=0.013308 top1=0.9453 | ttft=37.76ms
+
+=== [Suite B] Non-Greedy (T=1.0, top_p=0.95) Streaming, Parsers & Branching Subagents ===
+  [PASS] B1 reasoning_stream | sse=26 reas_ch=394 cont_ch=0 leak=False acc_len=7.2727272727272725
+  [PASS] B2 tool_call_parser | n_calls=0 names=[] json_ok=True finish=length
+  [PASS] B3 branching_subagents (8x concurrent) | errs=0 cached=[33..6267] | root_acc=7.111111111111111 branch_acc=4.146
+
+=== [Suite C] Long-Context Stress (>131K check, server max_model_len=1,048,576) ===
+  [PASS] LongCtx (gt_131k_full) | t0 prompt_tok=195884 ttft=6978.74ms err='' | t1 cached=195885 ttft=78.88ms | exact_vs_base=True
+
+=== [Suite D] Live HTTP Ingress Security Bounds ===
+  [PASS] bool_input_id    | HTTP 400 | {"error":"invalid type: boolean `true`, expected a sequence"}
+  [PASS] neg_input_id     | HTTP 400 | {"error":"input_ids contains token id out of range [0, 202048)"}
+  [PASS] oob_input_id     | HTTP 400 | {"error":"input_ids contains token id out of range [0, 202048)"}
+  [PASS] Post-probe /health HTTP 200
+
+=== [Metrics Snapshot (/metrics)] ===
+  sglang:cache_hit_rate                           : 0.0000 (delta=+0.0000)
+  sglang:full_token_usage                         : 0.0000 (delta=+0.0000)
+  sglang:gen_throughput                           : 105.2589 (delta=+105.2589)
+  sglang:kv_evictable_tokens                      : 206711.0000 (delta=+206551.0000)
+  sglang:mamba_evictable_tokens                   : 0.0000 (delta=+0.0000)
+  sglang:num_queue_reqs                           : 0.0000 (delta=+0.0000)
+  sglang:num_retracted_reqs                       : 0.0000 (delta=+0.0000)
+  sglang:num_running_reqs                         : 0.0000 (delta=+0.0000)
+  sglang:pending_prealloc_token_usage             : 0.0000 (delta=+0.0000)
+  sglang:prealloc_full_token_usage                : 0.0000 (delta=+0.0000)
+  sglang:prealloc_swa_token_usage                 : 0.0000 (delta=+0.0000)
+  sglang:spec_accept_length                       : 4.2745 (delta=+4.2745)
+  sglang:spec_accept_rate                         : 0.4678 (delta=+0.4678)
+  sglang:swa_evictable_tokens                     : 8833.0000 (delta=+8673.0000)
+  sglang:swa_token_usage                          : 0.0000 (delta=+0.0000)
+  sglang:token_usage                              : 0.0000 (delta=+0.0000)
+
+=== SERVING PARITY VERDICT: FAIL | greedy=False nongreedy=True longctx=True sec=True retract_delta=0.0 (23.55s, sha16=edf9f8ca303a0ba6) ===
+Wrote JSON -> /data/runs/v52_champion_nohic/serving_parity_v52_nohic.json

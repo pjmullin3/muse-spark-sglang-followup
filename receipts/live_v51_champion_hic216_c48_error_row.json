@@ -1,0 +1,97 @@
+{
+  "total_profile_export_lines": 2190,
+  "err_rows_in_profile_export": [
+    {
+      "line_idx": 2130,
+      "path": "/data/runs/v51_champion_hic216/c48/aiperf_artifacts/profile_export.jsonl",
+      "record": {
+        "metadata": {
+          "session_num": 1613,
+          "x_request_id": "8f8cfc49-22e4-4af4-8a72-ddfef18c76ea",
+          "x_correlation_id": "008b5cb8-1b3d-4aba-9f0f-3218c5b8e481",
+          "conversation_id": "259d1cc35e11b72660b8d6a33867cbb93759::aux:003",
+          "turn_index": 0,
+          "source_trace_id": "259d1cc35e11b72660b8d6a33867cbb93759",
+          "source_outer_idx": 25,
+          "source_kind": "weka_flat",
+          "credit_issued_ns": 1795955877682561936,
+          "request_start_ns": 1795955877688019470,
+          "request_ack_ns": 1795955878146239836,
+          "request_end_ns": 1795955878558667158,
+          "worker_id": "worker_d2c4646b",
+          "record_processor_id": "record_processor_4fb98c3e",
+          "benchmark_phase": "profiling",
+          "phase_index": 0,
+          "profiling_index": 0,
+          "phase_name": "profiling",
+          "phase_kind": "profiling",
+          "was_cancelled": false,
+          "context_overflow_skip": false,
+          "agent_depth": 1,
+          "parent_correlation_id": "1bc8fdc9-eade-47b6-9a34-a5c647dff636",
+          "root_correlation_id": "1bc8fdc9-eade-47b6-9a34-a5c647dff636"
+        },
+        "metrics": {
+          "error_isl": {
+            "value": 14862,
+            "unit": "tokens"
+          }
+        },
+        "error": {
+          "type": "InvalidInferenceResultError",
+          "message": "InvalidInferenceResultError('Invalid inference result: No responses with actual content were received from the server (only usage/metadata, null/empty data, or [DONE] markers)')",
+          "cause_chain": [
+            "InvalidInferenceResultError"
+          ]
+        }
+      }
+    }
+  ],
+  "error_artifact_files": [],
+  "aiperf_log_error_lines": [
+    {
+      "line": 175,
+      "text": "12:23:27.238 INFO     BranchOrchestrator stats: spawned=67 completed=14 errored=0 suspended=12 resumed=5 parents_failed_due_to_child_error=0 joins_suppressed=0 delayed=0 (branch_orchestrator.py:1782)"
+    },
+    {
+      "line": 1308,
+      "text": "12:38:07.488 INFO       rps=1.6 (avg 1.8)  tput_in=223,091/s  tput_out=1,556/s  done=1,609 ok=1,608 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1339,
+      "text": "12:38:40.373 INFO       rps=1.4 (avg 1.8)  tput_in=224,636/s  tput_out=1,560/s  done=1,654 ok=1,653 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1350,
+      "text": "12:39:13.253 INFO       rps=0.2 (avg 1.8)  tput_in=222,045/s  tput_out=1,602/s  done=1,659 ok=1,658 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1361,
+      "text": "12:39:46.213 INFO       rps=0.0 (avg 1.8)  tput_in=222,045/s  tput_out=1,602/s  done=1,659 ok=1,658 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1372,
+      "text": "12:40:19.104 INFO       rps=0.0 (avg 1.8)  tput_in=222,045/s  tput_out=1,602/s  done=1,659 ok=1,658 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1383,
+      "text": "12:40:51.916 INFO       rps=0.0 (avg 1.8)  tput_in=222,045/s  tput_out=1,602/s  done=1,659 ok=1,658 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1394,
+      "text": "12:41:24.736 INFO       rps=0.0 (avg 1.8)  tput_in=222,045/s  tput_out=1,602/s  done=1,659 ok=1,658 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1411,
+      "text": "12:41:27.455 INFO     BranchOrchestrator stats: spawned=147 completed=107 errored=0 suspended=33 resumed=29 parents_failed_due_to_child_error=0 joins_suppressed=1 delayed=75 (branch_orchestrator.py:1782)"
+    },
+    {
+      "line": 1475,
+      "text": "12:41:57.415 INFO       rps=0.0 (avg 1.8)  tput_in=222,045/s  tput_out=1,602/s  done=1,659 ok=1,658 err=1 (records_manager.py:1345)"
+    },
+    {
+      "line": 1495,
+      "text": "\u2502  N/A \u2502 InvalidInferenceResultError \u2502 InvalidInferenceResultError('Invalid inference result: No responses with actual content     \u2502     1 \u2502"
+    }
+  ]
+}

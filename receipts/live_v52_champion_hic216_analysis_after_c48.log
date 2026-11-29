@@ -1,0 +1,35 @@
+==========================================================================================================
+ AGENTX 8xH200 EXECUTIVE TELEMETRY & BOTTLENECK AUTOPSY :: v52_champion_hic216
+==========================================================================================================
+[1] THROUGHPUT / LATENCY / RELATIVE-TO-STOCK  (Node Anchor: c32=7851.9, c48=10241.9 | Stock C)
+  Rung | Reqs(Err) | Dur(s) | tok/s/GPU | vsNode | vsStkC |  ITL p50/p90/p95/p99 (ms) |  TTFT p50/p90/p99 (s) | 2xCap
+  -------------------------------------------------------------------------------------------------------------------
+  c48  |   1662(1) |  916.1 |  28,368.2 |  2.77x |  3.09x |       9.9/18.09/20.7/25.2 |      0.49/3.995/20.83 |  PASS
+  -> PROJECTED agentx_score (Stock C): 1.7101x (mode=all, ttft_viol=[])
+     Rung ratios: u1=3.30x[ASSUMED(pj)] u8=5.15x[ASSUMED(pj)] u16=1.00x[ASSUMED(stockC)] u32=1.00x[ASSUMED(stockC)] u48=0.86x[MEAS]
+     (With Stock C 1u/8u/16u fill instead of pj 1u/8u: 0.9700x)
+
+[2] ITL TAIL AUTOPSY (Pure-Decode vs Prefill-Interference Decomposition)
+  c48: p50=9.89ms | pure_decode(Q1_lowPF)=5.25ms | p90=18.09ms (tail p90-p50=+8.20ms, p99-p50=+15.36ms, p90/p50=1.83x)
+       Prefill-chunk attribution in ITL_p90: +12.84ms (71.0%) | Q4_highPF p50/p90=14.60/21.82ms | r(pf_rate)=+0.23 r(1/OSL)=-0.04
+       By OSL: OSL[<=64]:n=51 p50=6.2/p90=14.8ms  OSL[65-256]:n=631 p50=10.8/p90=20.7ms  OSL[257-1024]:n=617 p50=9.7/p90=17.9ms  OSL[>1024]:n=359 p50=9.8/p90=14.6ms
+  ServerLog: decode pure-ITL p50=5.94ms (verify_step p50=21.9ms, CG=99.4%) | prefill chunks n=3022 tok p50/p90/max=2758/16320/57344 chunk_ms p50/p90=192.2/1373.8ms
+
+[3] TTFT TAIL AUTOPSY (ISL / Cache-Miss / Concurrency Correlation)
+  c48: p50/p90/p99/max=0.49/3.995/20.83/46.36s | r(ISL)=+0.05 (rho=+0.24) | r(est_miss)=+0.30 | r(in_flight)=+0.27 r(conc_pf)=+0.33
+       By ISL: ISL[<32K]:n=128 p50=0.39/p90=5.11s  ISL[32K-128K]:n=1080 p50=0.44/p90=3.80s  ISL[128K-256K]:n=329 p50=0.54/p90=4.28s  ISL[>=256K]:n=125 p50=1.27/p90=4.49s
+       Worst4: 46.36s(ISL=258K,miss=9K,conc=30); 34.95s(ISL=225K,miss=8K,conc=28); 31.33s(ISL=11K,miss=0K,conc=33); 30.98s(ISL=30K,miss=1K,conc=29)
+  QueueWait (server.log): #queue-req p90=9.8, max=50, nonzero=57.1%
+
+[4] HICACHE / SPEC DECODE / VRAM (cap 127,466 MiB) / GPU POWER (700W TDP)
+  Prefix Hit: 92.66% (theo~96.34%) | Spec Acc Len: 3.64 (rate=0.38) | Retracts: 0 (log_events=0)
+  HiCache (snapshot_before): host_used=0.00M/39.06M (0.0%) | evicted=N/A (N/A) | dropped=0
+  Metrics[c48]: hit=92.71% acc=3.62 host=56.3% retract=0 D2H=34.6 GB/s H2D=35.6 GB/s
+  GPU VRAM (smi.csv, 12736 rows): peak=126,624 MiB vs 127,466 MiB (PASS, headroom=+842 MiB, steady=119,128 MiB, rank_spread=270 MiB)
+  GPU Power & Util: active_avg=650.2W / 700W (92.9%), peak=711.4W | SM_util=N/A SM_clk=N/A -> HEALTHY (92.9% TDP — GPU compute/HBM well-fed)
+
+[5] EXECUTIVE BOTTLENECK VERDICT
+  1. ITL_48=18.09ms > 16.89ms (Stock C u=8 threshold): loses flat-clamp on u=8; cut prefill chunk interference or boost verify step speed!
+  2. PREFILL-INTERFERENCE DOMINATES c48 ITL_p90: +12.84ms (71% of 18.09ms) above pure-decode p50=5.25ms -> tighten adaptive chunked-prefill / prefill-delayer!
+  3. LOW SPEC ACC LEN (0.00): check draft KV sanitization (U2A_REACH / DRAFT_SWA) or high-batch temp=1!
+==========================================================================================================

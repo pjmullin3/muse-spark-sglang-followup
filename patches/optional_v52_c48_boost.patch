@@ -1,0 +1,684 @@
+diff --git a/python/sglang/srt/distributed/device_communicators/shm_broadcast.py b/python/sglang/srt/distributed/device_communicators/shm_broadcast.py
+index 189a61f159..97f42a57dc 100644
+--- a/python/sglang/srt/distributed/device_communicators/shm_broadcast.py
++++ b/python/sglang/srt/distributed/device_communicators/shm_broadcast.py
+@@ -38,7 +38,7 @@ class SpinThenSleep:
+ 
+     def __init__(
+         self,
+-        spin_s: float = 10e-3,
++        spin_s: float = 50e-3,
+         min_sleep_s: float = 50e-6,
+         max_sleep_s: float = 500e-6,
+     ):
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 886bfb77e5..9795e1de35 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1453,12 +1453,12 @@ class Scheduler(
+             return False
+ 
+         # General queuing-pressure release: stop deferring if uncached prefill
+-        # backlog exceeds adaptive_chunk_mid_tokens per active decoder (Q / B > mid).
++        # backlog exceeds 2 * adaptive_chunk_mid_tokens per active decoder (Q / (2*B) > mid).
+         if (
+             self.adaptive_chunk_mid_tokens > 0
+             and running_bs > 0
+             and self._queued_prefill_tokens()
+-            > running_bs * self.adaptive_chunk_mid_tokens
++            > 2 * running_bs * self.adaptive_chunk_mid_tokens
+         ):
+             self._prefill_decode_interval_remaining = 0
+             return False
+@@ -4176,10 +4176,10 @@ class Scheduler(
+ 
+         - running_bs < adaptive_chunk_mid_bs (including running_bs == 0): no
+           saturated decode batch to protect -> use full base_chunk.
+-        - Otherwise, compute pure Little's-Law per-decoder backlog pressure Q / B.
++        - Otherwise, compute balanced per-decoder backlog pressure Q / (2 * B).
+           When backlog pressure exceeds adaptive_chunk_mid_tokens, smoothly scale
+-          the chunk up to min(base_chunk, Q // B) so large prefill backlogs drain
+-          without TTFT starvation; otherwise enforce the interactive
++          the chunk up to min(base_chunk, Q // (2 * B)) so large prefill backlogs
++          drain without TTFT starvation; otherwise enforce the interactive
+           decode-protection cap (mid_tokens or hi_tokens at running_bs >= hi_bs).
+         """
+         if base_chunk is None or self.adaptive_chunk_mid_tokens <= 0:
+@@ -4193,7 +4193,7 @@ class Scheduler(
+             if running_bs >= self.adaptive_chunk_hi_bs
+             else mid_cap
+         )
+-        pressure_cap = queued_tokens // max(1, running_bs)
++        pressure_cap = queued_tokens // max(1, 2 * running_bs)
+         if pressure_cap > mid_cap:
+             eff = min(base_chunk, pressure_cap)
+             backlog_dominated = True
+@@ -4456,22 +4456,28 @@ class Scheduler(
+         yield_short_cap = (
+             min(chunked_prefill_size, 4096)
+             if (chunked_prefill_size is not None and large_chunk_yield)
+-            else min(chunked_prefill_size or 0, 2048)
++            else min(
++                chunked_prefill_size or 0,
++                max(4096, self.adaptive_chunk_hi_tokens or 4096),
++            )
+         )
++        # Allow bounded (max 1 consecutive) active-chunk yield even when PDI > 0
++        # so short warm turns (<= yield_short_cap) do not head-of-line block for
++        # tens of seconds behind a long chunked_req while running_bs drains.
+         allow_chunk_yield = (
+-            self.short_prefill_hold is not None
+-            and self.prefill_decode_interval == 0
+-            and self.chunked_req is not None
++            self.chunked_req is not None
+             and chunked_prefill_size is not None
++            and bool(self.waiting_queue)
+             and self._chunk_yield_streak < 1
+             and (large_chunk_yield or chunk_rem > chunked_prefill_size)
+         )
+-        yields = allow_chunk_yield and self.short_prefill_hold.chunk_yields(
+-            chunk_rem,
+-            chunked_prefill_size,
+-            self.waiting_queue,
+-            self._prefill_work,
+-            short_cap=yield_short_cap,
++        yield_limit = (
++            min(chunk_rem, chunked_prefill_size, yield_short_cap)
++            if allow_chunk_yield
++            else 0
++        )
++        yields = allow_chunk_yield and yield_limit > 0 and any(
++            self._prefill_work(r) < yield_limit for r in self.waiting_queue
+         )
+ 
+         # Prefill policy
+diff --git a/python/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py b/python/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
+index 0a6de7db46..8f373e9c77 100644
+--- a/python/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
++++ b/python/sglang/srt/mem_cache/storage/mmap/mmap_allocator.py
+@@ -8,7 +8,6 @@ import os
+ import uuid
+ import weakref
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import Optional
+ 
+ import torch
+ 
+@@ -97,134 +96,7 @@ def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
+     return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
+ 
+ 
+-def _align_up(value: int, alignment: int) -> int:
+-    return ((value + alignment - 1) // alignment) * alignment
+-
+-
+-def _resolve_hicache_numa_node(numa_node: Optional[int]) -> Optional[int]:
+-    if numa_node is not None:
+-        return numa_node if numa_node >= 0 else None
+-    if not envs.SGLANG_HICACHE_HOST_NUMA_BIND.get():
+-        return None
+-    try:
+-        from sglang.srt.utils.numa_utils import get_current_cuda_numa_node
+-
+-        return get_current_cuda_numa_node()
+-    except Exception:
+-        return None
+-
+-
+-def _mbind_host_range(addr: int, length: int, numa_node: Optional[int]) -> bool:
+-    if numa_node is None or numa_node < 0 or length <= 0:
+-        return False
+-    try:
+-        from sglang.srt.utils.numa_utils import mbind_range
+-
+-        strict = envs.SGLANG_HICACHE_HOST_NUMA_STRICT.get()
+-        ok, _ = mbind_range(addr, length, numa_node, strict=strict)
+-        if not ok and strict:
+-            ok, _ = mbind_range(addr, length, numa_node, strict=False)
+-        return ok
+-    except Exception:
+-        return False
+-
+-
+-def _prefault_range(base: int, alloc_bytes: int, num_threads: int) -> None:
+-    if num_threads > 1 and alloc_bytes >= _THP_SIZE:
+-        chunk = max(_THP_SIZE, -(-alloc_bytes // num_threads))
+-        chunk = _align_up(chunk, _THP_SIZE)
+-        ranges = [
+-            (off, min(chunk, alloc_bytes - off))
+-            for off in range(0, alloc_bytes, chunk)
+-        ]
+-
+-        def _fault(rng):
+-            off, size = rng
+-            # memset is faster than MADV_POPULATE_WRITE; ctypes releases the GIL.
+-            _libc.memset(base + off, 0, size)
+-
+-        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+-            list(pool.map(_fault, ranges))
+-        return
+-
+-    if _has_madv_populate_write():
+-        if _libc.madvise(base, alloc_bytes, _MADV_POPULATE_WRITE) == 0:
+-            return
+-    _libc.memset(base, 0, alloc_bytes)
+-
+-
+-def _alloc_private_thp_mmap(
+-    n_bytes: int,
+-    num_threads: int,
+-    numa_node: Optional[int],
+-    *,
+-    use_thp: bool,
+-) -> tuple[ctypes.Array, bool, bool, bool]:
+-    """Allocate a 2 MiB-aligned private anonymous mapping with MADV_HUGEPAGE + mbind.
+-
+-    MAP_PRIVATE + MADV_DONTFORK enables anonymous THP (unlike MAP_SHARED shmem,
+-    which ignores MADV_HUGEPAGE under Ubuntu's default shmem_enabled=never) and
+-    prevents COW page splits after fork() on cudaHostRegister'd memory.
+-    Over-allocating by 2 MiB and immediately unmapping slack guarantees exact
+-    2 MiB PMD alignment at zero memory overhead.
+-    """
+-    if _libc is None:
+-        raise OSError("libc unavailable")
+-
+-    align_2mb = use_thp and n_bytes >= _THP_SIZE
+-    alloc_bytes = (
+-        _align_up(n_bytes, _THP_SIZE)
+-        if align_2mb
+-        else _align_up(n_bytes, mmap.PAGESIZE)
+-    )
+-    raw_bytes = alloc_bytes + _THP_SIZE if align_2mb else alloc_bytes
+-    raw_ptr = _libc.mmap(
+-        None,
+-        raw_bytes,
+-        _PROT_RW,
+-        mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+-        -1,
+-        0,
+-    )
+-    if raw_ptr is None or raw_ptr == _MAP_FAILED:
+-        errno = ctypes.get_errno()
+-        raise OSError(errno, os.strerror(errno))
+-
+-    if align_2mb:
+-        base = _align_up(raw_ptr, _THP_SIZE)
+-        lead = base - raw_ptr
+-        if lead > 0:
+-            _libc.munmap(ctypes.c_void_p(raw_ptr), lead)
+-        trail = (raw_ptr + raw_bytes) - (base + alloc_bytes)
+-        if trail > 0:
+-            _libc.munmap(ctypes.c_void_p(base + alloc_bytes), trail)
+-    else:
+-        base = raw_ptr
+-
+-    try:
+-        if _libc.madvise(base, alloc_bytes, _MADV_DONTFORK) != 0:
+-            errno = ctypes.get_errno()
+-            raise OSError(errno, "madvise(MADV_DONTFORK): " + os.strerror(errno))
+-
+-        thp_advised = False
+-        if align_2mb:
+-            thp_advised = _libc.madvise(base, alloc_bytes, _MADV_HUGEPAGE) == 0
+-
+-        # Apply NUMA mbind BEFORE prefaulting so every 2 MiB page faults locally.
+-        mbind_ok = _mbind_host_range(base, alloc_bytes, numa_node)
+-        _prefault_range(base, alloc_bytes, num_threads)
+-    except BaseException:
+-        _libc.munmap(ctypes.c_void_p(base), alloc_bytes)
+-        raise
+-
+-    array = (ctypes.c_uint8 * n_bytes).from_address(base)
+-    weakref.finalize(array, _libc.munmap, ctypes.c_void_p(base), alloc_bytes)
+-    return array, align_2mb, thp_advised, mbind_ok
+-
+-
+-def _mmap_private_parallel_prefaulted(
+-    alloc_bytes: int, num_threads: int, numa_node: Optional[int] = None
+-) -> mmap.mmap:
++def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mmap.mmap:
+     """Private anonymous THP mapping, prefaulted by `num_threads` threads.
+ 
+     Shared (shmem) faults plateau at a few GB/s; private THP faults scale with
+@@ -244,69 +116,73 @@ def _mmap_private_parallel_prefaulted(
+         mm.close()
+         raise OSError(errno, "madvise(MADV_DONTFORK): " + os.strerror(errno))
+     # Best effort: still correct on 4 KB pages if THP is disabled.
+-    _libc.madvise(base, alloc_bytes, _MADV_HUGEPAGE)
+-    _mbind_host_range(base, alloc_bytes, numa_node)
++    if envs.SGLANG_HICACHE_HOST_THP.get():
++        _libc.madvise(base, alloc_bytes, _MADV_HUGEPAGE)
++    if envs.SGLANG_HICACHE_HOST_NUMA_BIND.get():
++        from sglang.srt.utils.numa_utils import get_current_cuda_numa_node, mbind_range
++
++        target_numa = get_current_cuda_numa_node()
++        if target_numa is not None:
++            strict = envs.SGLANG_HICACHE_HOST_NUMA_STRICT.get()
++            ok, _ = mbind_range(base, alloc_bytes, target_numa, strict=strict)
++            if not ok and strict:
++                mbind_range(base, alloc_bytes, target_numa, strict=False)
++
++    chunk = max(_THP_SIZE, -(-alloc_bytes // max(num_threads, 1)))
++    chunk = -(-chunk // _THP_SIZE) * _THP_SIZE
++    ranges = [
++        (off, min(chunk, alloc_bytes - off)) for off in range(0, alloc_bytes, chunk)
++    ]
++
++    def _fault(rng):
++        off, size = rng
++        # memset is faster than MADV_POPULATE_WRITE; ctypes releases the GIL.
++        _libc.memset(base + off, 0, size)
+ 
+     try:
+-        _prefault_range(base, alloc_bytes, num_threads)
++        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
++            list(pool.map(_fault, ranges))
+     except BaseException:
+         mm.close()
+         raise
+     return mm
+ 
+ 
+-def _alloc_hugepage(
+-    n_bytes: int,
+-    alloc_bytes: int,
+-    extra_flags: int,
+-    numa_node: Optional[int] = None,
+-) -> ctypes.Array:
++def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.Array:
+     """Call mmap via libc with hugepage flags and return an owning ctypes array.
+ 
+     munmap fires automatically via weakref.finalize when the array is
+     garbage-collected (i.e. when the tensor that wraps it is freed).
+     """
+-    use_deferred_populate = numa_node is not None and numa_node >= 0
+-    flags = mmap.MAP_SHARED | mmap.MAP_ANONYMOUS | extra_flags
+-    if not use_deferred_populate:
+-        flags |= _MAP_POPULATE
+-    ptr = _libc.mmap(None, alloc_bytes, _PROT_RW, flags, -1, 0)
++    ptr = _libc.mmap(
++        None,
++        alloc_bytes,
++        mmap.PROT_READ | mmap.PROT_WRITE,
++        mmap.MAP_SHARED | mmap.MAP_ANONYMOUS | _MAP_POPULATE | extra_flags,
++        -1,
++        0,
++    )
+     if ptr is None or ptr == _MAP_FAILED:
+         errno = ctypes.get_errno()
+         raise OSError(errno, os.strerror(errno))
+-    if use_deferred_populate:
+-        try:
+-            _mbind_host_range(ptr, alloc_bytes, numa_node)
+-            _prefault_range(ptr, alloc_bytes, 1)
+-        except BaseException:
+-            _libc.munmap(ctypes.c_void_p(ptr), alloc_bytes)
+-            raise
+     array = (ctypes.c_uint8 * n_bytes).from_address(ptr)
+     weakref.finalize(array, _libc.munmap, ctypes.c_void_p(ptr), alloc_bytes)
+     return array
+ 
+ 
+-def alloc_mmap(
+-    dims: tuple, dtype: torch.dtype, *, numa_node: Optional[int] = None
+-) -> torch.Tensor:
++def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+     """Allocate a host tensor via anonymous mmap. Set SGLANG_HUGEPAGE_SIZE=2MB or 1GB for hugepages.
+ 
+-    MAP_SHARED + MAP_POPULATE (or MAP_PRIVATE + MADV_DONTFORK + prefault) are
+-    required so cudaHostRegister pins real, pre-faulted physical pages
+-    (otherwise pinning can race with COW or page faults and the device ends up
+-    reading stale data).
++    MAP_SHARED + MAP_POPULATE are both required so cudaHostRegister pins real,
++    pre-faulted physical pages (otherwise pinning can race with COW or page
++    faults and the device ends up reading stale data).
+ 
+     The tensor owns the mapping; munmap fires when the tensor is freed.
+     """
+     # Re-read per call (not cached) so that envs.SGLANG_HUGEPAGE_SIZE.override()
+     # works correctly in tests.
+     hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
+-    numel = math.prod(dims)
+-    n_bytes = numel * torch.empty([], dtype=dtype).element_size()
+-    if n_bytes == 0:
+-        return torch.empty(dims, dtype=dtype, device="cpu")
+-
+-    target_numa = _resolve_hicache_numa_node(numa_node)
++    n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
+ 
+     if hugepage_size == "":
+         page_size, extra_flags = mmap.PAGESIZE, 0
+@@ -333,10 +209,10 @@ def alloc_mmap(
+             )
+         else:
+             try:
+-                array = _alloc_hugepage(
+-                    n_bytes, alloc_bytes, extra_flags, numa_node=target_numa
+-                )
+-                return torch.frombuffer(array, dtype=dtype, count=numel).reshape(dims)
++                array = _alloc_hugepage(n_bytes, alloc_bytes, extra_flags)
++                return torch.frombuffer(
++                    array, dtype=dtype, count=math.prod(dims)
++                ).reshape(dims)
+             except OSError as e:
+                 logger.error(
+                     "Hugepage mmap via libc failed (%s); falling back to plain mmap. "
+@@ -346,40 +222,24 @@ def alloc_mmap(
+                 )
+         alloc_bytes = math.ceil(n_bytes / mmap.PAGESIZE) * mmap.PAGESIZE
+ 
+-    # Plain mmap path -- prefer 2 MiB-aligned private THP + NUMA mbind when libc
+-    # is available, falling back to shared prefaulted mmap if MADV_DONTFORK fails.
++    # Plain mmap path -- used directly when no hugepages requested, or as fallback.
++    # torch.frombuffer keeps a reference to mm inside the tensor storage, so mm
++    # stays alive until the tensor is freed and mmap.mmap.__del__ calls munmap.
+     num_threads = envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get()
+-    use_thp = envs.SGLANG_HICACHE_HOST_THP.get()
+-    if _libc is not None and (
+-        num_threads > 0 or use_thp or target_numa is not None
+-    ):
++    if num_threads > 0:
+         try:
+-            array, aligned_2mb, thp_advised, mbind_ok = _alloc_private_thp_mmap(
+-                n_bytes,
+-                max(num_threads, 1),
+-                target_numa,
+-                use_thp=use_thp,
++            mm = _mmap_private_parallel_prefaulted(alloc_bytes, num_threads)
++            return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
++                dims
+             )
+-            if n_bytes >= 64 * 1024 * 1024:
+-                logger.info(
+-                    "HiCache host mmap: %.2f GB | numa_node=%s mbind=%s "
+-                    "aligned_2mb=%s thp=%s threads=%d",
+-                    n_bytes / 1e9,
+-                    target_numa,
+-                    mbind_ok,
+-                    aligned_2mb,
+-                    thp_advised,
+-                    max(num_threads, 1),
+-                )
+-            return torch.frombuffer(array, dtype=dtype, count=numel).reshape(dims)
+         except OSError as e:
+-            logger.warning(
+-                "Private THP/NUMA host allocation failed (%s); falling back to "
++            logger.error(
++                "Parallel private host allocation failed (%s); falling back to the "
+                 "shared prefaulted mmap.",
+                 e,
+             )
+     mm = _mmap_prefaulted(-1, alloc_bytes, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+-    return torch.frombuffer(mm, dtype=dtype, count=numel).reshape(dims)
++    return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+ 
+ 
+ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.mmap]:
+diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
+index 50bcf71de5..567566d146 100644
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -1071,23 +1071,37 @@ class UnifiedRadixCache(BasePrefixCache):
+                 and self.is_write_back
+                 and not self.enable_storage
+                 and self.buffer_pipeline is None
+-                and hasattr(self.tree_core, "evict_device_requeue_parents")
++                and envs.SGLANG_HICACHE_PROACTIVE_WB.get()
++            )
++            has_requeue_parents = hasattr(
++                self.tree_core, "evict_device_requeue_parents"
+             )
+             batch_wb_limit = 32_768
+             pending_demotes: list[NodeId] = []
++            pending_demotes_set: set[NodeId] = set()
+             pending_tokens = 0
+ 
+-            def flush_pending_demotes() -> None:
++            def flush_pending_demotes(*, restart_walk: bool = True) -> None:
+                 nonlocal pending_tokens
+                 if not pending_demotes:
+                     return
+                 self._drain_write_back()
+                 demoted = list(pending_demotes)
+                 pending_demotes.clear()
++                pending_demotes_set.clear()
+                 pending_tokens = 0
+                 for nid in demoted:
+                     self._demote(nid, tracker)
+-                self.tree_core.evict_device_requeue_parents(ct, demoted)
++                if has_requeue_parents:
++                    self.tree_core.evict_device_requeue_parents(ct, demoted)
++                elif restart_walk and not (
++                    target_reached(ct)
++                    or (not to_target and tracker[ct] >= request_cnt)
++                ):
++                    # RustUnifiedTreeCore rebuilds its device-leaf heap in
++                    # microseconds, picking up all newly promoted parents cleanly.
++                    self.tree_core.evict_device_end(ct)
++                    self.tree_core.evict_device_start(ct, walk_quota)
+ 
+             self.tree_core.evict_device_start(ct, walk_quota)
+             try:
+@@ -1097,7 +1111,7 @@ class UnifiedRadixCache(BasePrefixCache):
+                         if pending_demotes:
+                             # Drain batched unbacked leaves, promoting their parents
+                             # onto the eviction heap before checking exhaustion.
+-                            flush_pending_demotes()
++                            flush_pending_demotes(restart_walk=True)
+                             if target_reached(ct) or (
+                                 not to_target and tracker[ct] >= request_cnt
+                             ):
+@@ -1105,6 +1119,13 @@ class UnifiedRadixCache(BasePrefixCache):
+                             continue
+                         if not made_progress:
+                             break
++                    elif node_id in pending_demotes_set:
++                        flush_pending_demotes(restart_walk=True)
++                        if target_reached(ct) or (
++                            not to_target and tracker[ct] >= request_cnt
++                        ):
++                            break
++                        continue
+                     else:
+                         backup_kv = self._evict_device_leaf(node_id, tracker)
+                     if node_id is not None and backup_kv is not None:
+@@ -1116,18 +1137,19 @@ class UnifiedRadixCache(BasePrefixCache):
+                             sync_wb_queued = True
+                             if batch_wb:
+                                 pending_demotes.append(node_id)
++                                pending_demotes_set.add(node_id)
+                                 pending_tokens += written
+                                 shortfall = max(0, request_cnt - tracker[ct])
+                                 if (
+                                     pending_tokens >= batch_wb_limit
+                                     or (not to_target and pending_tokens >= shortfall)
+                                 ):
+-                                    flush_pending_demotes()
++                                    flush_pending_demotes(restart_walk=True)
+                             else:
+                                 self._drain_write_back()
+                                 self._demote(node_id, tracker)
+                         else:
+-                            flush_pending_demotes()
++                            flush_pending_demotes(restart_walk=False)
+                             if self._drop_subtree_no_host(node_id, tracker):
+                                 logger.warning(
+                                     "write_back: KV subtree dropped without backup "
+@@ -1144,7 +1166,7 @@ class UnifiedRadixCache(BasePrefixCache):
+                                 )
+                     if target_reached(ct):
+                         break
+-                flush_pending_demotes()
++                flush_pending_demotes(restart_walk=False)
+             finally:
+                 self.tree_core.evict_device_end(ct)
+             if not (target_reached(ct) or (not to_target and tracker[ct] >= request_cnt)):
+diff --git a/python/sglang/srt/speculative/dflash_prompt_lookup.py b/python/sglang/srt/speculative/dflash_prompt_lookup.py
+index d6baed56f8..debe0fe7ab 100644
+--- a/python/sglang/srt/speculative/dflash_prompt_lookup.py
++++ b/python/sglang/srt/speculative/dflash_prompt_lookup.py
+@@ -1041,17 +1041,30 @@ def _build_kernel(
+             if USE_CAL:
+                 valid = live & (s == s) & (s > -1e30) & (s < 1e30)
+                 s_clean = tl.where(valid, s, float("-inf"))
+-                m = tl.max(s_clean, 0)
++                cls = 0 if n == 0 else 1
++                # Smoothly anneal from TREE_T (inv_t) at cold start (cal mass == 0)
++                # toward 1.0 as empirical rank calibration warms up, preventing
++                # sharp T=1.0 chain degeneration on cold low-concurrency runs.
++                tot_mass = tl.sum(
++                    tl.load(cal_ptr + (2 + cls) * K + kk).to(tl.float32), axis=0
++                )
++                cal_alpha = tot_mass / (tot_mass + PRIOR * 4.0)
++                eff_inv_t = inv_t + cal_alpha * (1.0 - inv_t)
++                s_scaled = tl.where(valid, s_clean * eff_inv_t, float("-inf"))
++                m = tl.max(s_scaled, 0)
+                 has_valid = m > float("-inf")
+-                ex = tl.where(valid & has_valid, tl.exp(tl.where(valid, s_clean - m, 0.0)), 0.0)
++                ex = tl.where(
++                    valid & has_valid,
++                    tl.exp(tl.where(valid, s_scaled - m, 0.0)),
++                    0.0,
++                )
+                 denom = tl.sum(ex, 0)
+                 safe_denom = tl.where(denom > 0.0, denom, 1.0)
+                 log_p = tl.where(
+                     valid & has_valid & (denom > 0.0),
+-                    s_clean - m - tl.log(safe_denom),
++                    s_scaled - m - tl.log(safe_denom),
+                     float("-inf"),
+                 )
+-                cls = 0 if n == 0 else 1
+                 log_fac = _tree_rank_log_factor(s_clean, cal_ptr, cls, K, PRIOR)
+                 f = tl.where(
+                     (rows[:, None] == n) & live,
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 0a4f9699ab..de4561e45b 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -157,14 +157,16 @@ def _get_zero_invalid_draft_kv_kernel():
+             row_stride,
+             ELEM_DTYPE: tl.constexpr,
+             BLOCK_ELEMS: tl.constexpr,
++            CHECK_VALID: tl.constexpr = True,
+         ):
+             idx = tl.program_id(0).to(tl.int64)
+             layer = tl.program_id(1).to(tl.int64)
+             slot = tl.load(slots_ptr + idx).to(tl.int64)
+             if slot < 0 or slot >= pool_size:
+                 return
+-            if tl.load(slot_valid_ptr + slot).to(tl.int8) != 0:
+-                return
++            if CHECK_VALID:
++                if tl.load(slot_valid_ptr + slot).to(tl.int8) != 0:
++                    return
+             pty = tl.pointer_type(ELEM_DTYPE)
+             k_base = tl.load(k_ptrs_ptr + layer).to(pty, bitcast=True) + slot * row_stride
+             v_base = tl.load(v_ptrs_ptr + layer).to(pty, bitcast=True) + slot * row_stride
+@@ -2740,6 +2742,76 @@ class DFlashWorkerV2(BaseSpecWorker):
+             setattr(outer_pool, "_draft_kv_slot_valid", self._draft_kv_slot_valid)
+         return self._draft_kv_slot_valid
+ 
++    def _zero_skipped_draft_kv_slots(self, locs: torch.Tensor) -> bool:
++        """Zero skipped draft KV slots once at skip time (zero D2H sync).
++
++        Avoids setting ``_has_unwritten_draft_slots=True`` when HiCache is off,
++        eliminating per-verify ``_mark_draft_kv_slots`` and per-extend
++        ``_sanitize_unwritten_draft_prefix`` kernel overhead.
++        """
++        if locs is None or locs.numel() == 0:
++            return True
++        pool = self._draft_kv_pool
++        k_bufs = getattr(pool, "k_buffer", None) if pool is not None else None
++        v_bufs = getattr(pool, "v_buffer", None) if pool is not None else None
++        if not (isinstance(k_bufs, list) and isinstance(v_bufs, list) and k_bufs):
++            return False
++        if not (
++            locs.is_cuda
++            and k_bufs[0].is_cuda
++            and k_bufs[0].dtype in (torch.bfloat16, torch.float16, torch.float32)
++        ):
++            return False
++        try:
++            import triton.language as tl
++
++            dtype_map = {
++                torch.bfloat16: tl.bfloat16,
++                torch.float16: tl.float16,
++                torch.float32: tl.float32,
++            }
++            pool_size = int(k_bufs[0].shape[0])
++            row_elems = int(k_bufs[0].numel() // max(pool_size, 1))
++            row_stride = int(k_bufs[0].stride(0))
++            if not all(
++                kb.is_contiguous()
++                and vb.is_contiguous()
++                and kb.shape == k_bufs[0].shape
++                and vb.shape == k_bufs[0].shape
++                and kb.dtype == k_bufs[0].dtype
++                and vb.dtype == k_bufs[0].dtype
++                for kb, vb in zip(k_bufs, v_bufs)
++            ):
++                return False
++            slots = locs.reshape(-1).to(device=k_bufs[0].device, dtype=torch.int64)
++            ptrs_cache = getattr(self, "_draft_kv_zero_ptrs", None)
++            k_ids = tuple(kb.data_ptr() for kb in k_bufs)
++            v_ids = tuple(vb.data_ptr() for vb in v_bufs)
++            if ptrs_cache is None or ptrs_cache[0] != (k_ids, v_ids):
++                k_ptrs = torch.tensor(k_ids, dtype=torch.int64, device=slots.device)
++                v_ptrs = torch.tensor(v_ids, dtype=torch.int64, device=slots.device)
++                self._draft_kv_zero_ptrs = ((k_ids, v_ids), k_ptrs, v_ptrs)
++            else:
++                _, k_ptrs, v_ptrs = ptrs_cache
++            kernel = _get_zero_invalid_draft_kv_kernel()
++            block_elems = 128 if row_elems <= 128 else 256
++            kernel[(slots.numel(), len(k_bufs))](
++                slots,
++                slots,
++                k_ptrs,
++                v_ptrs,
++                pool_size,
++                row_elems,
++                row_stride,
++                ELEM_DTYPE=dtype_map[k_bufs[0].dtype],
++                BLOCK_ELEMS=block_elems,
++                CHECK_VALID=False,
++                num_warps=4,
++            )
++            return True
++        except Exception:
++            return False
++
+     def _mark_draft_kv_slots(self, locs: torch.Tensor, valid: bool) -> None:
+         if locs is None or locs.numel() == 0:
+             return
+@@ -4251,6 +4323,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             if (
+                 slot_lookup is not None
+                 and not batch.forward_mode.is_idle()
++                and not self._greedy_exact(batch, batch.sampling_info)
+                 and batch.out_cache_loc is not None
+                 and batch.input_ids is not None
+             ):
+@@ -4335,7 +4408,11 @@ class DFlashWorkerV2(BaseSpecWorker):
+                     skip_idx = torch.cat(
+                         [torch.arange(a, b, device=device) for a, b in skip_ranges]
+                     )
+-                    self._mark_draft_kv_slots(cache_loc[skip_idx], False)
++                    skipped_locs = cache_loc[skip_idx]
++                    if get_memory().enable_hierarchical_cache or not self._zero_skipped_draft_kv_slots(
++                        skipped_locs
++                    ):
++                        self._mark_draft_kv_slots(skipped_locs, False)
+             hidden = logits_output.hidden_states
+             # `tap_sharded` is set eagerly in MuseSparkForConditionalGeneration.forward
+             # on BOTH Breakable CUDA Graph replays (where `MuseSpark1xModel.forward` is
+@@ -5220,7 +5297,7 @@ class DFlashWorkerV2(BaseSpecWorker):
+             batch.req_pool_indices, prefix_lens, out_tokens, commit_lens, reqs=batch.reqs
+         )
+         slot_lookup = self._get_slot_prompt_lookup()
+-        if slot_lookup is not None:
++        if slot_lookup is not None and not exact:
+             slot_lookup.record(
+                 kv_ids=verify_out_cache_loc, token_ids=verify_input_ids
+             )

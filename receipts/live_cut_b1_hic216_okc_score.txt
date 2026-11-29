@@ -1,0 +1,13 @@
+central 4.094  at stock's points: c1 5.456x · c4 4.229x · c16 3.277x (as c16 measured) · c32 3.415x (as c32 measured)
+plausible n=32    min 2.625  p10 2.625  median 3.333  p90 4.086  max 4.094
+full      n=1924  min 2.515  p10 2.908  median 4.038  p90 4.257  max 4.331
+  rule          samec=4.094  mincap=2.726  npcap=2.726  lowcap=4.161  eqc=2.726  curve=4.275  flat=4.161
+  interp        linear=4.094  loglog=4.005  logx=4.043  logy=4.056
+  mean_kind     arith=4.094  geo=4.009  harm=3.930  rom=3.868
+  imetric       e2e_p50=4.094  p50=4.120
+  frontier      all=4.094  pareto=4.094  hull=4.094
+  above         own=4.094  extrap=4.094  flat=4.094  zero=4.094
+  below         own=4.094  flat=4.161  extrap=4.275
+  ttft          both=4.094  first=4.094  later=4.094  all=4.094  none=4.094
+  ttft_policy   min=4.094  drop=4.094  keep=4.094  cap1=4.094
+  excluded_own  use=4.094  drop=4.094

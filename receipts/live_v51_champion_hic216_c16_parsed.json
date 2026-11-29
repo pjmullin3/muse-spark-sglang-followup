@@ -1,0 +1,21 @@
+{
+  "points": [
+    {
+      "path": "/data/runs/v51_champion_hic216/c16/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": true,
+      "invalid_reasons": null,
+      "requests_ok": 581,
+      "requests_err": 0,
+      "requests_warmup_dropped": 177,
+      "error_rate": 0.0,
+      "duration_s": 899.8,
+      "tok_s_per_gpu": 10214.5,
+      "itl_p90_ms": 7.83,
+      "interactivity_p90": 127.71,
+      "ttft_p90_s": 0.783,
+      "mean_isl": 125499.7,
+      "mean_osl": 1049.2,
+      "users": 16
+    }
+  ]
+}

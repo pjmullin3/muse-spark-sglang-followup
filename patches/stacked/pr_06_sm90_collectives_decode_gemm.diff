@@ -1,0 +1,3370 @@
+diff --git a/python/sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh b/python/sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh
+index 724d80f868..79c151de87 100644
+--- a/python/sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh
++++ b/python/sglang/kernels/jit/csrc/distributed/custom_all_reduce.cuh
+@@ -62,6 +62,7 @@ struct AllReducePullParams {
+   uint32_t rank;
+   void* const* __restrict__ graph_params;
+   PullWorkSpace<kWorldSize> ws;
++  void* landing;
+ };
+ 
+ /// `vec_offset` is a *vector index* and must stay folded into the base pointers
+@@ -354,28 +355,37 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
+   using namespace device;
+   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+   using vec_t = AlignedVector<packed_t<T>, kVecSize>;
++  using Lamport = distributed::LamportTrait<T, kVecSize * 2, 4>;
+   const auto num_total_vecs = params.num_vecs;
+   const auto avg_vecs = num_total_vecs / kWorldSize;
+   const auto rem_vecs = num_total_vecs % kWorldSize;
+   const auto num_vecs = avg_vecs + (params.rank < rem_vecs ? 1 : 0);
+   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
+   const auto impl = Impl{params, vec_offset};
++  const auto landing = params.landing ? static_cast<vec_t*>(params.landing) + vec_offset : nullptr;
+   PDLWaitPrimary<kUsePDL>();
+   const auto barrier = distributed::Barrier<kWorldSize>{
+       params.ws.semaphores.data(),
+       params.rank,
+-      /*num_arrives=*/2,
++      landing ? 1u : 2u,
+   };
+   barrier.arrive_relaxed(/*n=*/0);
+   __syncthreads();
+ 
++  if (landing) PDLTriggerSecondary<kUsePDL>();
+   const auto num_threads = blockDim.x * gridDim.x;
+   const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
+   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+     vec_t vec;
+     impl.load_reduce(vec, vid);
+-    impl.store_multi(vec, vid);
++    if (landing) {
++      Lamport::clear_pos_zero(vec.data());
++      ptx::st_multimem_16B(vec, landing, vid);
++    } else {
++      impl.store_multi(vec, vid);
++    }
+   }
++  if (landing) return;
+ 
+   PDLTriggerSecondary<kUsePDL>();
+   __syncthreads();
+@@ -426,7 +436,8 @@ struct AllReduceKernel {
+       const bool use_multicast) {
+     using namespace host;
+     const auto& comm = *comm_ref.get();
+-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
++    CHECK_HOST(algo == "1shot_pull" || algo.starts_with("2shot_pull") || algo == "1shot_push" || algo == "2shot_push")
++        << algo;
+     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
+     const auto num_elems_int64 = in.numel();
+@@ -459,6 +470,8 @@ struct AllReduceKernel {
+         // at least `kWorldSize - 1` warps in all, 1 for each peer
+         block_size = std::max(block_size, 32u * div_ceil(kWorldSize - 1, push.num_blocks));
+       }
++      cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
++          nbytes <= (512 << 10) ? cudaSharedmemCarveoutMaxShared : cudaSharedmemCarveoutDefault);
+       LaunchKernel(push.num_blocks, block_size, stream)  //
+           .enable_pdl(kUsePDL)(kernel, params);
+       return out;
+@@ -468,7 +481,8 @@ struct AllReduceKernel {
+     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
+     // only 2shot pull + graph mode forces inplace implementation
+     const auto is_inplace = use_graph && algo == "2shot_pull";
+-    Tensor out = is_inplace ? in : ffi::empty_like(in);
++    const auto staged = use_multicast && in.data_ptr() == pull.get_workspace<kWorldSize>(nbytes).workspaces[pull.rank];
++    Tensor out = is_inplace || staged ? in : ffi::empty_like(in);
+     const auto params = PullParams{
+         .output = out.data_ptr(),
+         .num_vecs = num_vecs,
+@@ -477,9 +491,11 @@ struct AllReduceKernel {
+         // Graph mode reduces over the caller's own registered buffers and only
+         // barriers on this plane; the eager modes stage the input through it.
+         .ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes),
++        .landing = algo == "2shot_pull_rows" ? static_cast<void*>(pull.mc_semaphore + pull.num_blocks) : nullptr,
+     };
+     const auto& ws = params.ws;
+     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
++    CHECK_HOST(!params.landing || staged) << "2shot_pull_rows: stage it";
+ 
+     const auto cuda_memcpy = [&](void* dst, const void* src) {
+       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
+@@ -516,7 +532,7 @@ struct AllReduceKernel {
+     } else /* algo == "2shot_pull" */ {
+       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
+       // first copy to the workspace
+-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
++      if (!use_graph && !staged) cuda_memcpy(local_workspace, in.data_ptr());
+ 
+       // then launch kernel to reduce in the workspace
+       if (use_multicast) {
+@@ -535,7 +551,7 @@ struct AllReduceKernel {
+       }
+ 
+       // finally copy from the workspace to output
+-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
++      if (!use_graph && !staged) cuda_memcpy(out.data_ptr(), local_workspace);
+     }
+     return out;
+   }
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/activation.cuh b/python/sglang/kernels/jit/csrc/elementwise/activation.cuh
+index fa8a1a2365..7b2269bd5a 100644
+--- a/python/sglang/kernels/jit/csrc/elementwise/activation.cuh
++++ b/python/sglang/kernels/jit/csrc/elementwise/activation.cuh
+@@ -96,6 +96,7 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
+   const auto input_offset = token_id * (num_vecs * 2) + offset;
+   const auto output_offset = kReuseInput ? input_offset : tid;
+   PDLWaitPrimary<kUsePDL>();
++  PDLTriggerSecondary<kUsePDL>();
+   const auto gate = device::load_as<vec_t>(params.input, input_offset);
+   const auto up = device::load_as<vec_t>(params.input, input_offset + num_vecs);
+   const float limit = device::cast<fp32_t>(device::cast<T>(params.clamp_limit));
+@@ -121,7 +122,6 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
+   } else {
+     device::store_as<vec_t>(params.out, out, output_offset);
+   }
+-  PDLTriggerSecondary<kUsePDL>();
+ }
+ 
+ struct UnaryActivationParams {
+diff --git a/python/sglang/kernels/jit/csrc/gemm/decode_gemm_sm90.cuh b/python/sglang/kernels/jit/csrc/gemm/decode_gemm_sm90.cuh
+new file mode 100644
+index 0000000000..6fb6c73704
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/gemm/decode_gemm_sm90.cuh
+@@ -0,0 +1,482 @@
++// Persistent SM90 WGMMA decode GEMM supporting paired pre_expert_proj + router_split2
++// with direct NVLS multicast push into the CustomAllReduceV2 Lamport push plane.
++// Weight TMA loads are issued ahead of PDLWaitPrimary() to hide HBM latency behind
++// the preceding norm_residual kernel; hidden_states TMA tiles are reused in SMEM.
++#include <sgl_kernel/tensor.h>
++
++#include <sgl_kernel/mbarrier.cuh>
++#include <sgl_kernel/runtime.cuh>
++
++#include <sgl_kernel/distributed/communicator.cuh>
++
++#include <cute/arch/mma_sm90.hpp>
++
++#include <cooperative_groups.h>
++#include <cuda.h>
++
++#include <cstdint>
++#include <utility>
++
++namespace sglang::decode_gemm {
++
++using namespace device;
++using namespace device::ptx;
++
++template <int TN, int KG = 1>
++struct Cfg {
++  static constexpr int B = 8192 + TN * 128;
++  static constexpr int S = 220 * 1024 / B / KG * KG;
++  static constexpr int M = S * B + 1024;
++};
++
++template <int N, class B = cute::bfloat16_t>
++using Atom =
++    decltype(cute::SM90::GMMA::ss_op_selector<B, B, float, cute::Shape<cute::_64, cute::Int<N>, cute::_16>>());
++
++struct Params {
++  void* y;
++  void* y2;
++  int m;
++  int kb;
++  int xr;
++  int t1;
++  uint8_t* gp_mc;
++  const device::distributed::Counter* gp_counter;
++  uint32_t gp_half;
++  uint32_t gp_rank;
++  int skip_y;
++};
++
++SGL_DEVICE uint64_t l2_evict_normal() {
++  uint64_t pol;
++  asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
++  return pol;
++}
++
++SGL_DEVICE uint64_t l2_evict_last() {
++  uint64_t pol;
++  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
++  return pol;
++}
++
++SGL_DEVICE uint64_t desc(uint32_t a) {
++  return ((a & 0x3FFFFu) >> 4) | (1ull << 16) | (64ull << 32) | (1ull << 62);
++}
++
++template <class O, int... I>
++SGL_DEVICE void gmma(uint64_t a, uint64_t b, float* d, std::integer_sequence<int, I...>) {
++  O::fma(a, b, d[I]...);
++}
++
++template <int TN, int KG, bool SPLIT_K, bool TILED>
++__global__ __launch_bounds__(KG * 128 + 128, 1) void decode_gemm_kernel(
++    const __grid_constant__ CUtensorMap wm,
++    const __grid_constant__ CUtensorMap xm,
++    const __grid_constant__ Params p,
++    const __grid_constant__ CUtensorMap wm2) {
++  using C = Cfg<TN, KG>;
++  extern __shared__ uint8_t raw[];
++  __shared__ __align__(8) uint64_t full[C::S], empty[C::S];
++  uint8_t* smem = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw) + 1023) & ~uintptr_t{1023});
++  const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
++  const bool hi = static_cast<int>(blockIdx.x) >= p.t1;
++  const CUtensorMap* w_map = hi ? &wm2 : &wm;
++  const int tid = static_cast<int>(threadIdx.x);
++  const int wg = tid / 128;
++  const int ns = static_cast<int>(gridDim.y);
++  const int sp = static_cast<int>(blockIdx.y);
++  const int r0 = (static_cast<int>(blockIdx.x) - (hi ? p.t1 : 0)) * 64;
++  const int m0 = TILED ? static_cast<int>(blockIdx.z) * TN : 0;
++  const int m_tile = TILED ? min(TN, p.m - m0) : p.m;
++  const int kb0 = sp * p.kb / ns;
++  const int steps = (sp + 1) * p.kb / ns - kb0;
++  auto at = [&](int s) -> uint32_t { return base + static_cast<uint32_t>(s * C::B); };
++  const uint32_t tx = static_cast<uint32_t>(8192 + p.xr * 128);
++
++  if (tid == 0) {
++    for (int s = 0; s < C::S; ++s) {
++      mbar_init(&full[s], 1);
++      mbar_init(&empty[s], 1);
++    }
++    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
++  }
++  __syncthreads();
++
++  // Producers: issue weight TMA prefetches ahead of PDLWaitPrimary, then load x.
++  // Non-tiled (M <= 256) uses stock TMA with L2_256B promotion (zero overhead);
++  // M-tiled (M > 256) uses evict_normal for L2-shared weights and evict_last for x.
++  if (tid == KG * 128 || tid == KG * 128 + 32) {
++    const bool w = tid == KG * 128;
++    [[maybe_unused]] uint64_t cache_pol = 0ull;
++    if constexpr (TILED) {
++      cache_pol = w ? l2_evict_normal() : l2_evict_last();
++    }
++    asm volatile("prefetch.tensormap [%0];" ::"l"(w ? w_map : &xm) : "memory");
++    if (!w) PDLWaitPrimary<true>();
++    for (int j = 0; j < steps; ++j) {
++      const int s = j % C::S;
++      if (j >= C::S) mbar_wait_parity(&empty[s], static_cast<uint32_t>((j / C::S - 1) & 1));
++      // x may land before w's expect_tx: the pending arrival keeps the phase open.
++      if (w) mbar_arrive_expect_tx(&full[s], tx);
++      if constexpr (TILED) {
++        asm volatile(
++            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
++            "[%0], [%1, {%2, %3}], [%4], %5;" ::"r"(at(s) + (w ? 0u : 8192u)),
++            "l"(w ? w_map : &xm),
++            "r"((kb0 + j) * 64),
++            "r"(w ? r0 : m0),
++            "r"(to_shared(&full[s])),
++            "l"(cache_pol)
++            : "memory");
++      } else {
++        asm volatile(
++            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], "
++            "[%4];" ::"r"(at(s) + (w ? 0u : 8192u)),
++            "l"(w ? w_map : &xm),
++            "r"((kb0 + j) * 64),
++            "r"(w ? r0 : 0),
++            "r"(to_shared(&full[s]))
++            : "memory");
++      }
++    }
++  }
++
++  PDLWaitPrimary<true>();
++  // Snapshot Lamport phase BEFORE triggering the secondary PDL kernel so the
++  // next collective cannot flip gp_counter before we write our slice (BUG-D10).
++  const uint32_t gp_half = p.gp_mc ? (p.gp_counter->get() & 1u) * p.gp_half : 0u;
++  PDLTriggerSecondary<true>();
++
++  float acc[TN / 2];
++  auto fence = [&] {
++#pragma unroll
++    for (int i = 0; i < TN / 2; ++i)
++      cute::warpgroup_fence_operand(acc[i]);
++  };
++  if (wg < KG) {
++#pragma unroll
++    for (int i = 0; i < TN / 2; ++i)
++      acc[i] = 0.0f;
++    for (int j = wg; j < steps; j += KG) {
++      const int s = j % C::S;
++      mbar_wait_parity(&full[s], static_cast<uint32_t>((j / C::S) & 1));
++      fence();
++      cute::warpgroup_arrive();
++#pragma unroll
++      for (int kk = 0; kk < 4; ++kk) {
++        gmma<Atom<TN>>(
++            desc(at(s) + static_cast<uint32_t>(kk * 32)),
++            desc(at(s) + 8192u + static_cast<uint32_t>(kk * 32)),
++            acc,
++            std::make_integer_sequence<int, TN / 2>{});
++      }
++      cute::warpgroup_commit_batch();
++      cute::warpgroup_wait<1>();
++      fence();
++      if (j >= KG && j - KG + C::S < steps && tid % 128 == 0) {
++        mbar_arrive(&empty[(j - KG) % C::S]);
++      }
++    }
++    cute::warpgroup_wait<0>();
++    fence();
++  }
++  __syncthreads();
++
++  float* part = reinterpret_cast<float*>(smem);
++  if (wg < KG) {
++#pragma unroll
++    for (int i = 0; i < TN / 2; ++i) {
++      const int row_idx = (wg * TN + (i / 4) * 8 + (tid % 4) * 2 + (i % 2)) * 68;
++      const int col_idx = ((tid / 32) % 4) * 16 + ((tid % 32) / 4) + (i & 2) * 4;
++      part[row_idx + col_idx] = acc[i];
++    }
++  }
++
++  const int ldy = p.t1 * 64;
++  // gp_half was snapshotted ahead of PDLTriggerSecondary<true>().
++
++  if constexpr (!SPLIT_K) {
++    // ns == 1 fast path: skip both cluster barriers and cl.map_shared_rank, read
++    // local SMEM `part` bank-conflict-free in row pairs, and emit 16B stores.
++    __syncthreads();
++    const int nvecs = m_tile * 8;
++    for (int q = tid; q < nvecs; q += KG * 128 + 128) {
++      const int q_base = q & ~15;
++      int lt, r;
++      if (q_base + 16 <= nvecs) {
++        const int u = q & 15;
++        lt = (q_base >> 3) + ((u >> 2) & 1);
++        r = ((u & 3) | ((u >> 1) & 4)) * 8;
++      } else {
++        lt = q >> 3;
++        r = (q & 7) * 8;
++      }
++      float4 sum0{}, sum1{};
++      for (int g = 0; g < KG; ++g) {
++        const float4 v0 = *reinterpret_cast<const float4*>(&part[(g * TN + lt) * 68 + r]);
++        const float4 v1 = *reinterpret_cast<const float4*>(&part[(g * TN + lt) * 68 + r + 4]);
++        sum0.x += v0.x;
++        sum0.y += v0.y;
++        sum0.z += v0.z;
++        sum0.w += v0.w;
++        sum1.x += v1.x;
++        sum1.y += v1.y;
++        sum1.z += v1.z;
++        sum1.w += v1.w;
++      }
++      const int t = TILED ? (m0 + lt) : lt;
++      if (hi) {
++        float* out2 = static_cast<float*>(p.y2) + static_cast<int64_t>(t) * ldy + r0 + r;
++        *reinterpret_cast<float4*>(out2) = sum0;
++        *reinterpret_cast<float4*>(out2 + 4) = sum1;
++      } else {
++        __nv_bfloat162 h[4] = {
++            __floats2bfloat162_rn(sum0.x, sum0.y),
++            __floats2bfloat162_rn(sum0.z, sum0.w),
++            __floats2bfloat162_rn(sum1.x, sum1.y),
++            __floats2bfloat162_rn(sum1.z, sum1.w),
++        };
++        if (!p.skip_y) {
++          bf16_t* out = static_cast<bf16_t*>(p.y) + static_cast<int64_t>(t) * ldy + r0 + r;
++          *reinterpret_cast<uint4*>(out) = *reinterpret_cast<uint4*>(h);
++        }
++        if (p.gp_mc) {
++          uint32_t v[4] = {
++              *reinterpret_cast<uint32_t*>(&h[0]),
++              *reinterpret_cast<uint32_t*>(&h[1]),
++              *reinterpret_cast<uint32_t*>(&h[2]),
++              *reinterpret_cast<uint32_t*>(&h[3]),
++          };
++#pragma unroll
++          for (int j = 0; j < 4; ++j) {
++            if ((v[j] & 0xffffu) == 0u) v[j] |= 0x8000u;
++            if ((v[j] >> 16) == 0u) v[j] |= 0x80000000u;
++          }
++          uint8_t* dst = p.gp_mc + gp_half +
++                         ((static_cast<uint32_t>(p.gp_rank) * static_cast<uint32_t>(p.m) + static_cast<uint32_t>(t)) *
++                              static_cast<uint32_t>(ldy) +
++                          static_cast<uint32_t>(r0 + r)) *
++                             sizeof(bf16_t);
++          asm volatile(
++              "multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};" ::"f"(__uint_as_float(v[0])),
++              "f"(__uint_as_float(v[1])),
++              "f"(__uint_as_float(v[2])),
++              "f"(__uint_as_float(v[3])),
++              "l"(dst)
++              : "memory");
++        }
++      }
++    }
++  } else {
++    // ns > 1 split-K path: full 16-threads/row contiguous DSMEM reduction so all
++    // warps coalesce cluster loads with zero regression on M <= 256.
++    auto cl = cooperative_groups::this_cluster();
++    cl.sync();
++    const int per = (m_tile + ns - 1) / ns;
++    const int lt0 = sp * per;
++    const int n = max(0, min(m_tile, lt0 + per) - lt0) * 16;
++    for (int q = tid; q < n; q += KG * 128 + 128) {
++      const int lt = lt0 + q / 16;
++      const int r = (q % 16) * 4;
++      float4 sum{};
++      for (int s = 0; s < ns; ++s) {
++        const float* remote = cl.map_shared_rank(part, s);
++        for (int g = 0; g < KG; ++g) {
++          const float4 v = *reinterpret_cast<const float4*>(&remote[(g * TN + lt) * 68 + r]);
++          sum.x += v.x;
++          sum.y += v.y;
++          sum.z += v.z;
++          sum.w += v.w;
++        }
++      }
++      const int t = TILED ? (m0 + lt) : lt;
++      if (hi) {
++        *reinterpret_cast<float4*>(static_cast<float*>(p.y2) + static_cast<int64_t>(t) * ldy + r0 + r) = sum;
++      } else {
++        __nv_bfloat162 h[2] = {__floats2bfloat162_rn(sum.x, sum.y), __floats2bfloat162_rn(sum.z, sum.w)};
++        if (!p.skip_y) {
++          bf16_t* out = static_cast<bf16_t*>(p.y) + static_cast<int64_t>(t) * ldy + r0 + r;
++          *reinterpret_cast<uint2*>(out) = *reinterpret_cast<uint2*>(h);
++        }
++        if (p.gp_mc) {
++          uint32_t v[2] = {*reinterpret_cast<uint32_t*>(&h[0]), *reinterpret_cast<uint32_t*>(&h[1])};
++#pragma unroll
++          for (int j = 0; j < 2; ++j) {
++            if ((v[j] & 0xffffu) == 0u) v[j] |= 0x8000u;
++            if ((v[j] >> 16) == 0u) v[j] |= 0x80000000u;
++          }
++          uint8_t* dst = p.gp_mc + gp_half +
++                         ((static_cast<uint32_t>(p.gp_rank) * static_cast<uint32_t>(p.m) + static_cast<uint32_t>(t)) *
++                              static_cast<uint32_t>(ldy) +
++                          static_cast<uint32_t>(r0 + r)) *
++                             sizeof(bf16_t);
++          asm volatile(
++              "multimem.st.relaxed.sys.global.v2.f32 [%0], {%1, %2};" ::"l"(dst),
++              "f"(__uint_as_float(v[0])),
++              "f"(__uint_as_float(v[1]))
++              : "memory");
++        }
++      }
++    }
++    cl.sync();
++  }
++}
++
++}  // namespace sglang::decode_gemm
++
++namespace sglang {
++
++struct DecodeGemmSm90 {
++  using TV = tvm::ffi::TensorView;
++  using Ref = tvm::ffi::Optional<host::distributed::CommunicatorRef>;
++  template <int V>
++  using Int = std::integral_constant<int, V>;
++
++  static CUtensorMap make_tma_map(TV t, int64_t rows, int64_t cols, uint32_t box_rows) {
++    CUtensorMap m{};
++    const cuuint64_t dims[2] = {static_cast<cuuint64_t>(cols), static_cast<cuuint64_t>(rows)};
++    const cuuint64_t strides[1] = {static_cast<cuuint64_t>(t.stride(0) * 2)};
++    const cuuint32_t boxes[2] = {64, box_rows};
++    const cuuint32_t unit[2] = {1, 1};
++    const CUresult res = cuTensorMapEncodeTiled(
++        &m,
++        CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
++        2,
++        t.data_ptr(),
++        dims,
++        strides,
++        boxes,
++        unit,
++        CU_TENSOR_MAP_INTERLEAVE_NONE,
++        CU_TENSOR_MAP_SWIZZLE_128B,
++        CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
++        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
++    host::RuntimeCheck(res == CUDA_SUCCESS, "TMA map encode failed with CUresult ", static_cast<int>(res));
++    return m;
++  }
++
++  static void run(TV x, TV w, TV y, TV w2, TV y2, int64_t ns, int64_t kg, Ref ref, int64_t tm, bool skip_y) {
++    const int64_t m = x.size(0);
++    const int64_t n = w.size(0);
++    const int64_t k = x.size(1);
++    host::RuntimeCheck(m > 0 && m <= 1024, "decode_gemm_sm90 requires 1 <= m <= 1024");
++    host::RuntimeCheck(n > 0 && n % 64 == 0 && k > 0 && k % 64 == 0, "n and k must be multiples of 64");
++    host::RuntimeCheck(ns >= 1 && ns <= 8, "cluster split ns must be in [1, 8]");
++    host::RuntimeCheck(kg == 1 || (kg == 2 && m <= 64), "kg must be 1, or 2 when m <= 64");
++
++    int64_t tile_m = tm;
++    if (tile_m == 0) {
++      if (m <= 32) {
++        tile_m = 32;
++      } else if (m <= 64) {
++        tile_m = 64;
++      } else if (m <= 128) {
++        tile_m = 128;
++      } else if (m <= 192) {
++        tile_m = 192;
++      } else if (m <= 256) {
++        tile_m = 256;
++      } else {
++        tile_m = 128;
++      }
++    }
++    host::RuntimeCheck(
++        tile_m == 32 || tile_m == 64 || tile_m == 128 || tile_m == 192 || tile_m == 256,
++        "decode_gemm_sm90 tile_m must be in {32, 64, 128, 192, 256}");
++    host::RuntimeCheck(
++        kg == 1 || (tile_m <= 64 && m <= tile_m), "kg == 2 requires tile_m <= 64 and m <= tile_m");
++
++    const bool pair = w2.data_ptr() != w.data_ptr();
++    const auto wm = make_tma_map(w, n, k, 64);
++    const auto wm2 = pair ? make_tma_map(w2, n, k, 64) : wm;
++    auto p = decode_gemm::Params{
++        .y = y.data_ptr(),
++        .y2 = y2.data_ptr(),
++        .m = static_cast<int>(m),
++        .kb = static_cast<int>(k / 64),
++        .xr = 0,
++        .t1 = static_cast<int>(n / 64),
++        .gp_mc = nullptr,
++        .gp_counter = nullptr,
++        .gp_half = 0,
++        .gp_rank = 0,
++        .skip_y = 0,
++    };
++    if (ref.has_value()) {
++      const auto& push = ref.value().get()->get_push_obj();
++      host::RuntimeCheck(
++          push.mc_workspace != nullptr && m * n * static_cast<int64_t>(push.world_size) * 2 <= push.slot_bytes &&
++              static_cast<int64_t>(push.slot_bytes) * push.world_size * 2 <= static_cast<int64_t>(UINT32_MAX),
++          "push plane slot too small or missing multicast mapping");
++      p.gp_mc = push.mc_workspace;
++      p.gp_counter = push.counter;
++      p.gp_half = static_cast<uint32_t>(push.slot_bytes * push.world_size);
++      p.gp_rank = push.rank;
++      p.skip_y = skip_y ? 1 : 0;
++    }
++
++    const auto launch_impl = [&](auto tile, auto groups, auto split_k, auto tiled) {
++      constexpr int TN = decltype(tile)::value;
++      constexpr int KG = decltype(groups)::value;
++      constexpr bool SK = decltype(split_k)::value;
++      constexpr bool TL = decltype(tiled)::value;
++      constexpr int smem = decode_gemm::Cfg<TN, KG>::M;
++      constexpr auto kernel = decode_gemm::decode_gemm_kernel<TN, KG, SK, TL>;
++      host::runtime::set_max_dynamic_smem_per_device<kernel>(x.device(), smem);
++      const int nm_tiles = TL ? static_cast<int>((m + TN - 1) / TN) : 1;
++      const int aligned_m = (p.m + 7) / 8 * 8;
++      p.xr = (!TL && aligned_m < TN) ? aligned_m : TN;
++      host::LaunchKernel(
++          dim3(
++              static_cast<unsigned>((n << pair) / 64),
++              static_cast<unsigned>(ns),
++              static_cast<unsigned>(nm_tiles)),
++          static_cast<unsigned>(KG * 128 + 128),
++          x.device(),
++          smem)
++          .config({.use_pdl = true, .cluster_dim = dim3(1, static_cast<unsigned>(ns), 1)})(
++              kernel, wm, make_tma_map(x, m, k, static_cast<uint32_t>(p.xr)), p, wm2);
++    };
++
++    const auto go = [&](auto tile, auto groups) {
++      constexpr int TN = decltype(tile)::value;
++      constexpr int KG = decltype(groups)::value;
++      const bool is_tiled = m > TN;
++      if (ns == 1) {
++        if constexpr (KG == 1) {
++          if (is_tiled) {
++            launch_impl(tile, groups, std::false_type{}, std::true_type{});
++          } else {
++            launch_impl(tile, groups, std::false_type{}, std::false_type{});
++          }
++        } else {
++          launch_impl(tile, groups, std::false_type{}, std::false_type{});
++        }
++      } else {
++        if constexpr (KG == 1) {
++          if (is_tiled) {
++            launch_impl(tile, groups, std::true_type{}, std::true_type{});
++          } else {
++            launch_impl(tile, groups, std::true_type{}, std::false_type{});
++          }
++        } else {
++          launch_impl(tile, groups, std::true_type{}, std::false_type{});
++        }
++      }
++    };
++
++    if (kg == 2 && m <= 64) {
++      if (tile_m <= 32) {
++        go(Int<32>{}, Int<2>{});
++      } else {
++        go(Int<64>{}, Int<2>{});
++      }
++      return;
++    }
++    [&]<int... T>(std::integer_sequence<int, T...>) {
++      ((tile_m == T && (go(Int<T>{}, Int<1>{}), true)) || ...);
++    }(std::integer_sequence<int, 32, 64, 128, 192, 256>{});
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/kimi_k3/comm/ar_fusion.cuh b/python/sglang/kernels/jit/csrc/kimi_k3/comm/ar_fusion.cuh
+index ad17a13254..ecbf8f5317 100644
+--- a/python/sglang/kernels/jit/csrc/kimi_k3/comm/ar_fusion.cuh
++++ b/python/sglang/kernels/jit/csrc/kimi_k3/comm/ar_fusion.cuh
+@@ -755,6 +755,7 @@ struct AllReduceFusionKernel {
+     const int64_t nbytes = int64_t(params.num_vecs) * 16;
+     CHECK_HOST(nbytes <= push.slot_bytes) << "input size " << nbytes << " exceeds push slot size " << push.slot_bytes;
+     const auto kernel = residual.has_value() ? res_push_kernel<true> : res_push_kernel<false>;
++    cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+     host::LaunchKernel(push.num_blocks, choose_block_size(params.num_vecs), input.device())
+         .enable_pdl(kUsePDL)(kernel, params);
+   }
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/all_gather.cuh b/python/sglang/kernels/jit/csrc/muse_spark/all_gather.cuh
+index be1fee0724..82242136be 100644
+--- a/python/sglang/kernels/jit/csrc/muse_spark/all_gather.cuh
++++ b/python/sglang/kernels/jit/csrc/muse_spark/all_gather.cuh
+@@ -24,7 +24,7 @@ namespace muse_all_gather {
+ 
+ using device::distributed::Counter;
+ 
+-constexpr uint32_t kBlock = 128;
++constexpr uint32_t kMaxBlock = 1024;
+ constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per thread
+ 
+ template <uint32_t kWorld>
+@@ -40,18 +40,20 @@ struct Params {
+   const bf16_t* c;      // [M, N] or null
+   bf16_t* out;          // [M, N]
+   uint32_t num_rows;
++  uint32_t pushed;
+ };
+ 
+ // Slot layout inside a phase half: dense [world][M][N / world] bf16.
+ template <uint32_t N, uint32_t kWorld, bool kHasB, bool kHasC, bool kUsePDL>
+-__global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
++__global__ __launch_bounds__(kMaxBlock) void all_gather_kernel(const __grid_constant__ Params<kWorld> params) {
+   using namespace device;
+   using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
+   constexpr uint32_t kNLocal = N / kWorld;
+   static_assert(N % kVec == 0 && kNLocal % kVec == 0, "a vector must never cross a rank block");
+   const auto bx = blockIdx.x;
+   const auto tx = threadIdx.x;
+-  const uint32_t tid = bx * kBlock + tx;
++  const uint32_t block = blockDim.x;
++  const uint32_t tid = bx * block + tx;
+   PDLWaitPrimary<kUsePDL>();
+   const uint32_t phase = params.counter[bx].get() & 1;
+   const uint32_t half_off = phase * params.half_bytes;
+@@ -61,15 +63,16 @@ __global__ __launch_bounds__(kBlock) void all_gather_kernel(const __grid_constan
+     [[unlikely]];
+     PDLTriggerSecondary<kUsePDL>();
+     __syncthreads();
+-    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += kBlock) {
++    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += block) {
+       params.counter[i].set(phase ^ 1);
+     }
+     return void();
+   }
+ 
+   // Bound the grid to the existing AR counters; larger batches use a stride.
+-  const uint32_t stride = (gridDim.x - 1) * kBlock * kVec;
+-  for (uint32_t local_elem = tid * kVec; local_elem < params.num_rows * kNLocal; local_elem += stride) {
++  const uint32_t stride = (gridDim.x - 1) * block * kVec;
++  for (uint32_t local_elem = tid * kVec; !params.pushed && local_elem < params.num_rows * kNLocal;
++       local_elem += stride) {
+     uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
+     // +0.0 is the "not arrived" marker; -0.0 is numerically identical
+     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
+@@ -127,8 +130,13 @@ struct MuseSparkAllGather {
+   template <bool kHasB, bool kHasC>
+   static constexpr auto kernel = muse_all_gather::all_gather_kernel<N, kWorld, kHasB, kHasC, kUsePDL>;
+ 
+-  static void
+-  run(CommunicatorRef ref, TensorView local, std::optional<TensorView> b, std::optional<TensorView> c, TensorView out) {
++  static void run(
++      CommunicatorRef ref,
++      TensorView local,
++      std::optional<TensorView> b,
++      std::optional<TensorView> c,
++      TensorView out,
++      bool pushed) {
+     using namespace host;
+     const auto& push = ref.get()->get_push_obj();
+ 
+@@ -158,13 +166,18 @@ struct MuseSparkAllGather {
+         .c = c.has_value() ? static_cast<const bf16_t*>(c.value().data_ptr()) : nullptr,
+         .out = static_cast<bf16_t*>(out.data_ptr()),
+         .num_rows = num_tokens,
++        .pushed = pushed,
+     };
+     const auto num_vecs = num_tokens * N / muse_all_gather::kVec;
+     CHECK_HOST(push.num_blocks >= 2) << "gather needs a work block and a counter-update block";
+-    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, muse_all_gather::kBlock), push.num_blocks - 1);
++    uint32_t block = 128;
++    while (block < muse_all_gather::kMaxBlock && block*(push.num_blocks-1) < num_vecs) block *= 2;
++    const auto num_work_blocks = std::min(host::div_ceil(num_vecs, block), push.num_blocks-1);
+     const auto fn =
+         b.has_value() ? (c.has_value() ? kernel<1, 1> : kernel<1, 0>) : (c.has_value() ? kernel<0, 1> : kernel<0, 0>);
+-    host::LaunchKernel(num_work_blocks + 1, muse_all_gather::kBlock, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
++    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
++        num_tokens * N <= (256 << 10) ? cudaSharedmemCarveoutMaxShared : cudaSharedmemCarveoutDefault);
++    host::LaunchKernel(num_work_blocks+1, block, device.unwrap()).enable_pdl(kUsePDL)(fn, params);
+   }
+ };
+ 
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/all_gather_norm_residual.cuh b/python/sglang/kernels/jit/csrc/muse_spark/all_gather_norm_residual.cuh
+index 645bf67c06..d6810f1156 100644
+--- a/python/sglang/kernels/jit/csrc/muse_spark/all_gather_norm_residual.cuh
++++ b/python/sglang/kernels/jit/csrc/muse_spark/all_gather_norm_residual.cuh
+@@ -51,8 +51,10 @@ SGL_DEVICE uint32_t begin_phase(const Params& params) {
+ template <uint32_t kNLocal, int kNumThreads>
+ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
+   const uint32_t num_local = params.num_rows * kNLocal;
+-  const uint32_t worker = blockIdx.x * kNumThreads + threadIdx.x;
+-  const uint32_t stride = gridDim.x * kNumThreads * kVec;
++  const uint32_t kPushers = gridDim.x <= 64 || kNumThreads < 32 ? kNumThreads : 32;
++  if (threadIdx.x >= kPushers) return;
++  const uint32_t worker = blockIdx.x * kPushers + threadIdx.x;
++  const uint32_t stride = gridDim.x * kPushers * kVec;
+   for (uint32_t elem = worker * kVec; elem < num_local; elem += stride) {
+     uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
+     uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
+@@ -66,6 +68,23 @@ SGL_DEVICE void push_local_slice(const Params& params, uint32_t half_off) {
+   }
+ }
+ 
++template <uint32_t kNLocal, int kNumThreads>
++SGL_DEVICE void push_row_slice(const Params& params, uint32_t half_off, uint32_t row) {
++  if (row >= params.num_rows) return;
++  const uint32_t num_local = params.num_rows * kNLocal;
++  for (uint32_t c = threadIdx.x * kVec; c < kNLocal; c += kNumThreads * kVec) {
++    const uint32_t elem = row * kNLocal + c;
++    uint4 raw = *reinterpret_cast<const uint4*>(params.local + elem);
++    uint32_t* w = reinterpret_cast<uint32_t*>(&raw);
++#pragma unroll
++    for (uint32_t j = 0; j < 4; ++j) {
++      if ((w[j] & 0xffffu) == 0) w[j] |= 0x8000u;
++      if ((w[j] >> 16) == 0) w[j] |= 0x80000000u;
++    }
++    device::ptx::st_multimem_16B(raw, params.ws_mc + half_off + (params.rank * num_local + elem) * sizeof(bf16_t), 0);
++  }
++}
++
+ SGL_DEVICE bool vector_pending(uint4 raw) {
+   return (raw.x & 0xffffu) == 0 || (raw.x >> 16) == 0 || (raw.y & 0xffffu) == 0 || (raw.y >> 16) == 0 ||
+          (raw.z & 0xffffu) == 0 || (raw.z >> 16) == 0 || (raw.w & 0xffffu) == 0 || (raw.w >> 16) == 0;
+@@ -112,6 +131,30 @@ receive_pack(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col, in
+   return cache[pack % 2];
+ }
+ 
++template <int kN, int kStride, uint32_t kNLocal>
++SGL_DEVICE void take_packs(bf16_t* gathered, uint32_t num_rows, uint32_t row, uint32_t col,
++                           uint4 (&raw)[kN]) {
++  bf16_t* src[kN];
++#pragma unroll
++  for (int i = 0; i < kN; ++i) {
++    const uint32_t c = col + i * kStride * kVec;
++    src[i] = gathered + ((c / kNLocal) * num_rows + row) * kNLocal + c % kNLocal;
++  }
++  bool pending;
++  do {
++    pending = false;
++#pragma unroll
++    for (int i = 0; i < kN; ++i) {
++      device::ptx::ld_relaxed_16B(raw[i], src[i], 0);
++      pending |= vector_pending(raw[i]);
++    }
++  } while (pending);
++  device::AlignedVector<uint32_t, 4> zero;
++  zero.fill(0);
++#pragma unroll
++  for (int i = 0; i < kN; ++i) zero.store(src[i]);
++}
++
+ }  // namespace muse_ag_norm
+ 
+ // C > 1: one cluster per row; muse_spark_norm_residual_cluster's arithmetic.
+@@ -343,11 +386,22 @@ __global__ void __launch_bounds__(kNumThreads)
+   PDLWaitPrimary<kUsePDL>();
+   const uint32_t phase = muse_ag_norm::begin_phase<kNumThreads>(params);
+   const uint32_t half_off = phase * params.half_bytes;
+-  muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
+-  PDLTriggerSecondary<kUsePDL>();
++  const bool pipe = params.num_rows > 512 && params.num_rows > 2 * gridDim.x;
++  if (pipe) {
++    muse_ag_norm::push_row_slice<kNLocal, kNumThreads>(params, half_off, blockIdx.x);
++    muse_ag_norm::push_row_slice<kNLocal, kNumThreads>(params, half_off, blockIdx.x + gridDim.x);
++  } else {
++    muse_ag_norm::push_local_slice<kNLocal, kNumThreads>(params, half_off);
++    PDLTriggerSecondary<kUsePDL>();
++  }
+ 
+   const auto gathered = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
++  bool pdl = !pipe;
+   for (uint32_t row = blockIdx.x; row < params.num_rows; row += gridDim.x) {
++    if (pipe) {
++      muse_ag_norm::push_row_slice<kNLocal, kNumThreads>(params, half_off, row + 2 * gridDim.x);
++      if (!pdl && row + 3 * gridDim.x >= params.num_rows) { PDLTriggerSecondary<kUsePDL>(); pdl = true; }
++    }
+     const int64_t base = static_cast<int64_t>(row) * kHidden;
+     const auto stream = static_cast<const fp32_t*>(norm.stream) + base;
+     const auto out = static_cast<bf16_t*>(norm.output) + base;
+@@ -358,9 +412,8 @@ __global__ void __launch_bounds__(kNumThreads)
+     F32Vec stream_v[kPacks][kFParts];
+     F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
+     BF16Vec pre_w_pf[kPreSlots];
+-    uint4 receive_cache[2];
+ 
+-    float sum_sq = 0.0f;
++
+ #pragma unroll
+     for (int p = 0; p < kPacks; ++p) {
+       const int idx = threadIdx.x + p * kNumThreads;
+@@ -386,9 +439,15 @@ __global__ void __launch_bounds__(kNumThreads)
+         for (int q = 0; q < kPairs; ++q)
+           post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
+       }
+-      const uint4 raw = muse_ag_norm::receive_pack<kPacks, kNumThreads, kNLocal>(
+-          gathered, params.num_rows, row, idx * kVec, p, receive_cache);
+-      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw);
++    }
++    uint4 raw[kPacks];
++    muse_ag_norm::take_packs<kPacks, kNumThreads, kNLocal>(gathered, params.num_rows, row,
++                                                           threadIdx.x * kVec, raw);
++
++    float sum_sq = 0.0f;
++#pragma unroll
++    for (int p = 0; p < kPacks; ++p) {
++      const auto& branch_v = *reinterpret_cast<const BF16Vec*>(&raw[p]);
+ #pragma unroll
+       for (int q = 0; q < kPairs; ++q) {
+         auto v = cast<fp32x2_t>(branch_v[q]);
+@@ -629,10 +688,12 @@ struct MuseSparkAllGatherNormResidual {
+           kPostNormIsInputScale,
+           kHasPostWeight,
+           kHasGate>;
+-      [[maybe_unused]] static const bool cluster_configured = [kernel] {
++      static const int max_active_clusters = [kernel] {
+         if constexpr (kClusterSize > 8) {
+           RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+         }
++
++        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+         cudaLaunchConfig_t occupancy_config{};
+         occupancy_config.gridDim = dim3(kClusterSize);
+         occupancy_config.blockDim = dim3(kNumThreads);
+@@ -644,8 +705,20 @@ struct MuseSparkAllGatherNormResidual {
+             kClusterSize,
+             " exceeds this kernel/device limit ",
+             max_cluster_size);
+-        return true;
++        cudaLaunchAttribute cluster_attr{};
++        cluster_attr.id = cudaLaunchAttributeClusterDimension;
++        cluster_attr.val.clusterDim = {static_cast<unsigned int>(kClusterSize), 1, 1};
++        occupancy_config.attrs = &cluster_attr;
++        occupancy_config.numAttrs = 1;
++        int max_active = 0;
++        RuntimeDeviceCheck(cudaOccupancyMaxActiveClusters(&max_active, kernel, &occupancy_config));
++        return max_active;
+       }();
++      RuntimeCheck(
++          static_cast<int>(num_rows) <= max_active_clusters,
++          "all_gather_norm_residual cluster grid (", num_rows, " clusters of ", kClusterSize,
++          ") exceeds co-resident max_active_clusters (", max_active_clusters,
++          "); multi-wave Lamport spin-wait would deadlock");
+       LaunchKernel(grid, kNumThreads, device)
+           .config({
+               .use_pdl = kUsePDL,
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/all_gather_rms_norm.cuh b/python/sglang/kernels/jit/csrc/muse_spark/all_gather_rms_norm.cuh
+new file mode 100644
+index 0000000000..ed967f8dc4
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/muse_spark/all_gather_rms_norm.cuh
+@@ -0,0 +1,181 @@
++// bf16 all-gather of [M, N / world] column slices fused with fp32 RMSNorm; all_gather.cuh's protocol, a row per block.
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/cta.cuh>
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++
++#include <sgl_kernel/distributed/communicator.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <algorithm>
++#include <cstdint>
++
++namespace sglang {
++
++namespace muse_ag_rms_norm {
++
++using device::distributed::Counter;
++
++constexpr uint32_t kVec = 16 / sizeof(bf16_t);  // 8 bf16 (16B) per vector
++
++struct Params {
++  uint8_t* ws_local;      // LOCAL VA of the push workspace base (poll + reset)
++  uint8_t* ws_mc;         // multicast VA of the push workspace base (push)
++  Counter* counter;       // per-block phase counters
++  uint32_t num_counters;  // PushPlane::num_blocks
++  uint32_t half_bytes;    // world_size * slot_bytes
++  uint32_t rank;
++  const bf16_t* local;   // [M, N / world]
++  const bf16_t* weight;  // [N]
++  float eps;
++  bf16_t* out;  // [M, N]
++  uint32_t num_rows;
++};
++
++}  // namespace muse_ag_rms_norm
++
++// Slot layout inside a phase half: dense [world][M][N / world] bf16, as all_gather.cuh.
++template <uint32_t N, uint32_t kWorld, uint32_t kNumThreads, bool kUsePDL, bool kAlreadyPushed = false>
++__global__ __launch_bounds__(kNumThreads) void all_gather_rms_norm_kernel(
++    const __grid_constant__ muse_ag_rms_norm::Params params) {
++  using namespace device;
++  using namespace muse_ag_rms_norm;
++  using vec_t = AlignedVector<bf16x2_t, kVec / 2>;
++  using Lamport = distributed::LamportTrait<bf16_t, kVec, /*kAtom=*/2>;
++  constexpr uint32_t kNLocal = N / kWorld;
++  constexpr uint32_t kVecs = N / (kNumThreads * kVec);
++  constexpr uint32_t kNumWarps = kNumThreads / kWarpThreads;
++  constexpr float kInvN = 1.0f / static_cast<float>(N);
++  static_assert(N % (kNumThreads * kVec) == 0 && kNLocal % kVec == 0, "a vector must never cross a rank block");
++  static_assert(kNumWarps <= kWarpThreads);
++  const auto bx = blockIdx.x;
++  const auto tx = threadIdx.x;
++  PDLWaitPrimary<kUsePDL>();
++  const uint32_t phase = params.counter[bx].get() & 1;
++  const uint32_t half_off = phase * params.half_bytes;
++
++  // the last block flips its own counter and every one past the grid
++  if (const auto num_blocks = gridDim.x; bx == num_blocks - 1) {
++    [[unlikely]];
++    PDLTriggerSecondary<kUsePDL>();
++    __syncthreads();
++    for (uint32_t i = num_blocks - 1 + tx; i < params.num_counters; i += kNumThreads) {
++      params.counter[i].set(phase ^ 1);
++    }
++    return void();
++  }
++  const uint32_t num_work_blocks = gridDim.x - 1;
++
++  if constexpr (!kAlreadyPushed) {
++    const uint32_t stride = num_work_blocks * kNumThreads * kVec;
++    for (uint32_t local_elem = (bx * kNumThreads + tx) * kVec; local_elem < params.num_rows * kNLocal;
++         local_elem += stride) {
++      uint4 raw = *reinterpret_cast<const uint4*>(params.local + local_elem);
++      // +0.0 is the "not arrived" marker; -0.0 is numerically identical
++      Lamport::clear_pos_zero(&raw);
++      const uint32_t byte_off = half_off + (params.rank * params.num_rows * kNLocal + local_elem) * sizeof(bf16_t);
++      ptx::st_multimem_16B(raw, params.ws_mc + byte_off, 0);
++    }
++  }
++  PDLTriggerSecondary<kUsePDL>();
++
++  __shared__ float warp_sums[kNumWarps];
++  const auto base = reinterpret_cast<bf16_t*>(params.ws_local + half_off);
++  for (uint32_t row = bx; row < params.num_rows; row += num_work_blocks) {
++    fp32x2_t values[kVecs][kVec / 2];
++    float sum = 0.0f;
++#pragma unroll
++    for (uint32_t v = 0; v < kVecs; ++v) {
++      const uint32_t col = (tx + v * kNumThreads) * kVec;
++      bf16_t* src = base + ((col / kNLocal) * params.num_rows + row) * kNLocal + col % kNLocal;
++      uint4 raw;
++      do {
++        ptx::ld_relaxed_16B(raw, src, 0);
++      } while (Lamport::has_pos_zero(&raw));
++      AlignedVector<uint32_t, 4> zero;
++      zero.fill(0);
++      zero.store(src);
++      const auto& gathered = *reinterpret_cast<const vec_t*>(&raw);
++#pragma unroll
++      for (uint32_t j = 0; j < kVec / 2; ++j) {
++        values[v][j] = cast<fp32x2_t>(gathered[j]);
++        sum = fmaf(values[v][j].x, values[v][j].x, sum);
++        sum = fmaf(values[v][j].y, values[v][j].y, sum);
++      }
++    }
++    const float rstd = math::rsqrt(cta::reduce_sum<kNumThreads>(sum, warp_sums) * kInvN + params.eps);
++#pragma unroll
++    for (uint32_t v = 0; v < kVecs; ++v) {
++      const uint32_t index = tx + v * kNumThreads;
++      vec_t weight, out;
++      weight.load(params.weight, index);
++#pragma unroll
++      for (uint32_t j = 0; j < kVec / 2; ++j) {
++        const auto w = cast<fp32x2_t>(weight[j]);
++        out[j] = cast<bf16x2_t>(fp32x2_t{values[v][j].x * rstd * w.x, values[v][j].y * rstd * w.y});
++      }
++      out.store(params.out + int64_t(row) * N, index);
++    }
++    __syncthreads();  // warp_sums is rewritten by the next row
++  }
++  __syncthreads();
++  if (tx == 0) params.counter[bx].set(phase ^ 1);
++}
++
++using host::distributed::CommunicatorRef;
++
++template <uint32_t N, uint32_t kWorld, uint32_t kNumThreads, bool kUsePDL>
++struct MuseSparkAllGatherRmsNorm {
++  static constexpr uint32_t kNLocal = N / kWorld;
++
++  /// \brief Gathers every rank's column slice of each row through the push plane, then RMS-normalizes the rows.
++  static void
++  run(CommunicatorRef ref,
++      tvm::ffi::TensorView local,
++      tvm::ffi::TensorView weight,
++      tvm::ffi::TensorView out,
++      double eps,
++      bool pushed) {
++    using namespace host;
++    const auto& push = ref.get()->get_push_obj();
++    auto M = SymbolicSize{"num_tokens"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    TensorMatcher({M, kNLocal}).with_dtype<bf16_t>().with_device(device).verify(local);
++    TensorMatcher({N}).with_dtype<bf16_t>().with_device(device).verify(weight);
++    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
++    const auto num_tokens = static_cast<uint32_t>(M.unwrap());
++    RuntimeCheck(num_tokens >= 1, "fused all-gather RMSNorm requires M >= 1");
++    RuntimeCheck(push.world_size == kWorld, "the kernel is compiled for TP", kWorld);
++    RuntimeCheck(int64_t(num_tokens) * N * 2 <= int64_t(push.slot_bytes), "gathered rows exceed the push slot size");
++    RuntimeCheck(push.mc_workspace != nullptr, "requires a multicast-capable push plane");
++    RuntimeCheck(push.num_blocks >= 2, "gather needs a work block and a counter-update block");
++    RuntimeCheck(int64_t(push.slot_bytes) * kWorld * 2 <= int64_t(UINT32_MAX), "push plane offsets exceed 32 bits");
++
++    const auto params = muse_ag_rms_norm::Params{
++        .ws_local = push.workspaces[push.rank],
++        .ws_mc = push.mc_workspace,
++        .counter = push.counter,
++        .num_counters = push.num_blocks,
++        .half_bytes = static_cast<uint32_t>(push.slot_bytes * push.world_size),
++        .rank = push.rank,
++        .local = static_cast<const bf16_t*>(local.data_ptr()),
++        .weight = static_cast<const bf16_t*>(weight.data_ptr()),
++        .eps = static_cast<float>(eps),
++        .out = static_cast<bf16_t*>(out.data_ptr()),
++        .num_rows = num_tokens,
++    };
++    const uint32_t num_work_blocks = std::min<uint32_t>(num_tokens, push.num_blocks - 1);
++    const auto kernel = pushed ? all_gather_rms_norm_kernel<N, kWorld, kNumThreads, kUsePDL, true>
++                               : all_gather_rms_norm_kernel<N, kWorld, kNumThreads, kUsePDL, false>;
++    LaunchKernel(num_work_blocks + 1, kNumThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/norm_residual.cuh b/python/sglang/kernels/jit/csrc/muse_spark/norm_residual.cuh
+index 3958da2f2d..f8979db5f9 100644
+--- a/python/sglang/kernels/jit/csrc/muse_spark/norm_residual.cuh
++++ b/python/sglang/kernels/jit/csrc/muse_spark/norm_residual.cuh
+@@ -21,6 +21,7 @@
+ #include <sgl_kernel/utils.cuh>
+ #include <sgl_kernel/vec.cuh>
+ 
++#include <sgl_kernel/distributed/ptx.cuh>
+ #include <tvm/ffi/container/tensor.h>
+ #include <tvm/ffi/optional.h>
+ 
+@@ -31,9 +32,9 @@ namespace sglang {
+ 
+ struct NormResidualParams {
+   const void* __restrict__ branch;
+-  const void* __restrict__ stream;
++  const void* stream;
+   void* __restrict__ output;
+-  void* __restrict__ new_stream;
++  void* new_stream;
+   void* __restrict__ router_out;
+   const void* __restrict__ post_weight;
+   const void* __restrict__ pre_weight;
+@@ -45,6 +46,7 @@ struct NormResidualParams {
+   bool gate_channel_wise;
+   bool has_pre_weight;
+   bool pre_norm_bf16;
++  void* rows;
+ };
+ 
+ namespace device::norm_residual {
+@@ -64,6 +66,16 @@ inline constexpr int kFPairs = kFVec / 2;
+ SGL_DEVICE fp32x2_t round_bf16(fp32x2_t v) {
+   return cast<fp32x2_t>(cast<bf16x2_t>(v));
+ }
++template <class V> SGL_DEVICE void ldcs(bool cs, V& d, const void* b, int i) {
++  if (!cs) return d.load(b, i);
++  uint4 u; asm volatile("ld.global.cs.v4.b32 {%0,%1,%2,%3},[%4];" : "=r"(u.x),"=r"(u.y),"=r"(u.z),"=r"(u.w) : "l"((const uint4*)b + i));
++  d = reinterpret_cast<const V&>(u);
++}
++template <class V> SGL_DEVICE void stcs(bool cs, const V& s, void* b, int i) {
++  if (!cs) return s.store(b, i);
++  const uint4 u = reinterpret_cast<const uint4&>(s);
++  asm volatile("st.global.cs.v4.b32 [%0],{%1,%2,%3,%4};" :: "l"((uint4*)b + i),"r"(u.x),"r"(u.y),"r"(u.z),"r"(u.w) : "memory");
++}
+ 
+ }  // namespace device::norm_residual
+ 
+@@ -79,7 +91,8 @@ template <
+     bool kPostNormIsInputScale,
+     bool kHasRouter,
+     bool kPostWeight,
+-    bool kGate>
++    bool kGate,
++    bool kRows = false>
+ __global__ void __launch_bounds__(kNumThreads)
+     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
+   using namespace device;
+@@ -118,17 +131,9 @@ __global__ void __launch_bounds__(kNumThreads)
+   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
+   BF16Vec pre_w_pf[kPreSlots];
+ 
+-  PDLWaitPrimary<kUsePDL>();
+-
+-  float sum_sq = 0.0f;
+ #pragma unroll
+   for (int p = 0; p < kPacks; ++p) {
+     const int idx = threadIdx.x + p * kNumThreads;
+-    BF16Vec branch_v;
+-    branch_v.load(branch, idx);
+-#pragma unroll
+-    for (int j = 0; j < kFParts; ++j)
+-      stream_v[p][j].load(stream, idx * kFParts + j);
+     if constexpr (kPrefetchWeights) {
+       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
+       if constexpr (kGate) {
+@@ -148,6 +153,39 @@ __global__ void __launch_bounds__(kNumThreads)
+       for (int q = 0; q < kPairs; ++q)
+         post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
+     }
++  }
++  uint4 landed_v[kPacks];
++  if constexpr (!kRows) {
++    PDLWaitPrimary<kUsePDL>();
++  } else {
++#pragma unroll
++    for (int p = 0; p < kPacks; ++p) {
++#pragma unroll
++      for (int j = 0; j < kFParts; ++j) stream_v[p][j].load(stream, (threadIdx.x + p * kNumThreads) * kFParts + j);
++    }
++    const auto landed = static_cast<uint4*>(params.rows) + base / kVec;
++    for (bool pending = true; pending;) {
++      pending = false;
++#pragma unroll
++      for (int p = 0; p < kPacks; ++p) {
++        ptx::ld_relaxed_16B(landed_v[p], landed, threadIdx.x + p * kNumThreads);
++        pending |= !(landed_v[p].x && landed_v[p].y && landed_v[p].z && landed_v[p].w);
++      }
++    }
++#pragma unroll
++    for (int p = 0; p < kPacks; ++p) landed[threadIdx.x + p * kNumThreads] = make_uint4(0, 0, 0, 0);
++  }
++
++  float sum_sq = 0.0f;
++#pragma unroll
++  for (int p = 0; p < kPacks; ++p) {
++    const int idx = threadIdx.x + p * kNumThreads;
++    BF16Vec branch_v;
++    if constexpr (kRows) branch_v = reinterpret_cast<const BF16Vec&>(landed_v[p]);
++    else ldcs(!kPrefetchWeights, branch_v, branch, idx);
++#pragma unroll
++    for (int j = 0; j < kFParts && !kRows; ++j)
++      ldcs(!kPrefetchWeights, stream_v[p][j], stream, idx * kFParts + j);
+ #pragma unroll
+     for (int q = 0; q < kPairs; ++q) {
+       auto v = cast<fp32x2_t>(branch_v[q]);
+@@ -162,6 +200,7 @@ __global__ void __launch_bounds__(kNumThreads)
+     }
+   }
+ 
++  PDLTriggerSecondary<kUsePDL>();
+   sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
+   const float post_rstd = math::rsqrt(sum_sq / kHidden + params.post_eps);
+ 
+@@ -225,7 +264,7 @@ __global__ void __launch_bounds__(kNumThreads)
+     }
+ #pragma unroll
+     for (int j = 0; j < kFParts; ++j)
+-      new_stream_v[j].store(new_stream, idx * kFParts + j);
++      stcs(!kPrefetchWeights, new_stream_v[j], new_stream, idx * kFParts + j);
+   }
+ 
+   pre_sum_sq = cta::reduce_sum<kNumThreads>(pre_sum_sq, kNumWarps == 1 ? smem : smem + kNumWarps);
+@@ -267,8 +306,7 @@ __global__ void __launch_bounds__(kNumThreads)
+         router_v[j].store(router, idx * kFParts + j);
+     }
+   }
+-
+-  PDLTriggerSecondary<kUsePDL>();
++  if (kRows && blockIdx.x == gridDim.x - 1) PDLWaitPrimary<kUsePDL>();
+ }
+ 
+ // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
+@@ -451,6 +489,7 @@ __global__ void __launch_bounds__(kNumThreads)
+     ptx::publish_cluster_barriers();
+   }
+   ptx::cluster_arrive_relaxed();
++  if constexpr (kClusterSize >= 8) PDLTriggerSecondary<kUsePDL>();
+ 
+   fp32x2_t values[kPacks][kPairs];
+   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
+@@ -632,7 +671,8 @@ struct MuseSparkNormResidual {
+       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
+       double post_eps,
+       double pre_eps,
+-      bool pre_norm_bf16) {
++      bool pre_norm_bf16,
++      int64_t rows) {
+     using namespace host;
+ 
+     auto M = SymbolicSize{"num_tokens"};
+@@ -687,6 +727,7 @@ struct MuseSparkNormResidual {
+         .gate_channel_wise = gate_channel_wise,
+         .has_pre_weight = pre_weight.has_value(),
+         .pre_norm_bf16 = pre_norm_bf16,
++        .rows = reinterpret_cast<void*>(rows),
+     };
+     const auto device = device_.unwrap();
+ 
+@@ -694,6 +735,11 @@ struct MuseSparkNormResidual {
+ 
+     const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
+       if constexpr (kClusterSize == 1) {
++        if (params.rows)
++          return LaunchKernel(num_rows, kNumThreads, device).config({.use_pdl = kUsePDL})(
++              muse_spark_norm_residual_kernel<kHidden, kNumThreads, kUsePDL, kPrefetchWeights, kPostNormIsInputScale,
++                                              kHasRouter, kHasPostWeight, kHasGate, true>,
++              params);
+         LaunchKernel(num_rows, kNumThreads, device)
+             .config({.use_pdl = kUsePDL})(
+                 muse_spark_norm_residual_kernel<
+@@ -721,6 +767,7 @@ struct MuseSparkNormResidual {
+           if constexpr (kClusterSize > 8) {
+             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+           }
++          cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+           cudaLaunchConfig_t occupancy_config{};
+           occupancy_config.gridDim = dim3(kClusterSize);
+           occupancy_config.blockDim = dim3(kNumThreads);
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh b/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh
+index 8255489435..bdc1b6ab88 100644
+--- a/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh
++++ b/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh
+@@ -79,6 +79,7 @@ struct RoutingParams {
+   int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
+   const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
+   const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
++  int lo_offset;
+   int num_tokens;
+   int num_experts;
+   int64_t stride_gm;
+@@ -112,6 +113,7 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+ 
+   // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
+   if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
++    PDLWaitPrimary<kUsePDL>();
+     if (lane < kTopK) {
+       params.topk_ids[token * params.stride_im + lane] = -1;
+       // The Triton op emits the id sentinel with a zero weight half.
+@@ -122,7 +124,22 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+     return;
+   }
+ 
++  // Prefetch immutable bias weights ahead of PDLWaitPrimary to overlap HBM/L2
++  // latency with the primary decode GEMM epilogue.
++  float biased[kEPL];
++#pragma unroll
++  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
++    const int base = v * kGroupExperts + lane * 4;
++    float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if (base < params.num_experts) b = *reinterpret_cast<const float4*>(params.bias + base);
++    biased[v * 4 + 0] = b.x;
++    biased[v * 4 + 1] = b.y;
++    biased[v * 4 + 2] = b.z;
++    biased[v * 4 + 3] = b.w;
++  }
++
+   PDLWaitPrimary<kUsePDL>();
++  PDLTriggerSecondary<kUsePDL>();
+ 
+   const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+   float score[kEPL];
+@@ -133,6 +150,10 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+     const int base = v * kGroupExperts + lane * 4;
+     float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
+     if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
++    if (params.lo_offset != 0 && base < params.num_experts) {
++      const float4 l = *reinterpret_cast<const float4*>(row + params.lo_offset + base);
++      g = make_float4(g.x + l.x, g.y + l.y, g.z + l.z, g.w + l.w);
++    }
+     score[v * 4 + 0] = g.x;
+     score[v * 4 + 1] = g.y;
+     score[v * 4 + 2] = g.z;
+@@ -168,20 +189,6 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+       score[s] = div_full(score[s], row_sum);
+   }
+ 
+-  float biased[kEPL];
+-#pragma unroll
+-  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
+-    const int base = v * kGroupExperts + lane * 4;
+-    float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-    if (base < params.num_experts) b = *reinterpret_cast<const float4*>(params.bias + base);
+-    biased[v * 4 + 0] = b.x;
+-    biased[v * 4 + 1] = b.y;
+-    biased[v * 4 + 2] = b.z;
+-    biased[v * 4 + 3] = b.w;
+-  }
+-
+-  PDLTriggerSecondary<kUsePDL>();
+-
+   float key[kEPL];
+ #pragma unroll
+   for (int s = 0; s < kEPL; ++s) {
+@@ -221,7 +228,14 @@ __global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+ 
+ #pragma unroll
+   for (int k = 0; k < kTopK; ++k) {
++#if !defined(USE_ROCM) && defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH >= 800 && SGL_CUDA_ARCH < 1000
++    const int raw = __float_as_int(key[0]);
++    const int top = __reduce_max_sync(
++        warp::kFullMask, key[0] != key[0] ? INT32_MIN : raw ^ ((raw >> 31) & INT32_MAX));
++    const float round_max = __int_as_float(top ^ ((top >> 31) & INT32_MAX));
++#else
+     const float round_max = warp::reduce_max(key[0]);
++#endif
+     const bool is_head = key[0] == round_max;
+ 
+     // Lowest expert id among the tied heads: within one kGroupExperts-wide
+@@ -283,6 +297,7 @@ void fused_muse_spark_routing(
+     tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
+     tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
+     tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
++    bool halves,
+     double router_output_multiplier,
+     double route_scale,
+     double division_eps) {
+@@ -295,7 +310,7 @@ void fused_muse_spark_routing(
+   SymbolicDevice device_;
+   device_.set_options<kDLCUDA>();
+ 
+-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
++  TensorMatcher({T, E}).with_strides({-1, 1}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+   TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
+   TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
+   TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+@@ -320,6 +335,7 @@ void fused_muse_spark_routing(
+       .packed_topk_ids = nullptr,
+       .local_expert_mapping = nullptr,
+       .num_valid_tokens = nullptr,
++      .lo_offset = 0,
+       .num_tokens = num_tokens,
+       .num_experts = num_experts,
+       .stride_gm = gating_output.stride(0),
+@@ -348,6 +364,10 @@ void fused_muse_spark_routing(
+     RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
+     params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+   }
++  if (halves) {
++    RuntimeCheck(gating_output.stride(0) >= 2 * num_experts, "gating_output stride must hold hi and lo halves");
++    params.lo_offset = num_experts;
++  }
+ 
+   if (num_tokens == 0) return;
+ 
+diff --git a/python/sglang/kernels/ops/activation/softcap.py b/python/sglang/kernels/ops/activation/softcap.py
+index d1025c4510..ae04197b8f 100644
+--- a/python/sglang/kernels/ops/activation/softcap.py
++++ b/python/sglang/kernels/ops/activation/softcap.py
+@@ -91,7 +91,7 @@ def cast_to_float32_logits(logits, output):
+     return _softcap_logits(logits, None, output)
+ 
+ 
+-@triton.jit
++@triton.jit(do_not_specialize=["num_tokens"])
+ def _gathered_softcap_logits_kernel(
+     gathered_ptr,
+     output_ptr,
+diff --git a/python/sglang/kernels/ops/communication/muse_spark_all_gather.py b/python/sglang/kernels/ops/communication/muse_spark_all_gather.py
+index c9eaf738f2..7ac700e639 100644
+--- a/python/sglang/kernels/ops/communication/muse_spark_all_gather.py
++++ b/python/sglang/kernels/ops/communication/muse_spark_all_gather.py
+@@ -34,6 +34,16 @@ SMALL_PROJECTION_MAX_TOKENS = 8
+ MAX_TOKENS = 512
+ _VEC = 8
+ 
++SM90_MAX_TOKENS = 1024
++
++
++def projection_max_tokens(device):
++    ca = torch.cuda.get_device_capability(device)
++    if ca == (10, 3):
++        return MAX_TOKENS
++    if ca == (9, 0):
++        return SM90_MAX_TOKENS
++    return 0
+ 
+ @cache_once
+ def _jit_module(n: int, world_size: int) -> Module:
+@@ -47,6 +57,42 @@ def _jit_module(n: int, world_size: int) -> Module:
+     )
+ 
+ 
++def _rms_norm_threads(n: int) -> int:
++    return min(512, n // _VEC)
++
++
++@cache_once
++def _rms_norm_module(n: int, world_size: int) -> Module:
++    args = make_cpp_args(n, world_size, _rms_norm_threads(n), is_arch_support_pdl())
++    return load_jit(
++        "muse_spark_all_gather_rms_norm",
++        *args,
++        cuda_files=["muse_spark/all_gather_rms_norm.cuh"],
++        cuda_wrappers=[("run", f"MuseSparkAllGatherRmsNorm<{args}>::run")],
++        extra_cuda_cflags=["-O3"],
++    )
++
++
++def gemm_ag_rms_norm_supported(
++    comm: Optional[CustomAllReduceV2],
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    norm_weight: Optional[torch.Tensor],
++) -> bool:
++    """Whether ``gemm_ag_rms_norm`` applies: ``gemm_ag`` plus RMSNorm geometry."""
++    if (
++        norm_weight is None
++        or norm_weight.dtype != torch.bfloat16
++        or norm_weight.shape != (weight.shape[0],)
++        or not norm_weight.is_contiguous()
++        or not gemm_ag_supported(comm, x, weight)
++    ):
++        return False
++    n = weight.shape[0]
++    threads = _rms_norm_threads(n)
++    return threads >= 32 and threads % 32 == 0 and n % (threads * _VEC) == 0
++
++
+ def gemm_ag_supported(
+     comm: Optional[CustomAllReduceV2], x: torch.Tensor, weight: torch.Tensor
+ ) -> bool:
+@@ -66,13 +112,13 @@ def gemm_ag_supported(
+     m, k = x.shape
+     n = weight.shape[0]
+     return (
+-        1 <= m <= MAX_TOKENS
++        m >= 1
+         and (
+             m <= SMALL_PROJECTION_MAX_TOKENS
+             or (
+                 comm.world_size in (4, 8)
+-                and n in (4096, 8192)
+-                and torch.cuda.get_device_capability(x.device) == (10, 3)
++                and n in (2048, 4096, 8192)
++                and m <= projection_max_tokens(x.device) * (8192 // n)
+             )
+         )
+         and weight.shape[1] == k
+@@ -89,9 +135,25 @@ def all_gather(
+     out: torch.Tensor,
+     b: Optional[torch.Tensor] = None,
+     c: Optional[torch.Tensor] = None,
++    pushed: bool = False,
+ ) -> torch.Tensor:
+     """``out[:, rank slice] = local`` gathered from every rank, (+ b) (+ c)."""
+     _jit_module(out.shape[1], comm.world_size).run(
+-        comm.obj, local.contiguous(), b, c, out
++        comm.obj, local.contiguous(), b, c, out, pushed
++    )
++    return out
++
++
++def all_gather_rms_norm(
++    comm: CustomAllReduceV2,
++    local: torch.Tensor,
++    norm_weight: torch.Tensor,
++    out: torch.Tensor,
++    eps: float,
++    pushed: bool = False,
++) -> torch.Tensor:
++    """``F.rms_norm`` of every rank's gathered ``local`` column slice."""
++    _rms_norm_module(out.shape[1], comm.world_size).run(
++        comm.obj, local.contiguous(), norm_weight, out, eps, pushed
+     )
+     return out
+diff --git a/python/sglang/kernels/ops/communication/muse_spark_all_gather_norm_residual.py b/python/sglang/kernels/ops/communication/muse_spark_all_gather_norm_residual.py
+index abfdf4d3c5..7aeae3d060 100644
+--- a/python/sglang/kernels/ops/communication/muse_spark_all_gather_norm_residual.py
++++ b/python/sglang/kernels/ops/communication/muse_spark_all_gather_norm_residual.py
+@@ -13,6 +13,7 @@ from sglang.kernels.jit.utils import (
+     make_cpp_args,
+ )
+ from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
++    _cluster_launch_config,
+     norm_residual_launch_config,
+ )
+ 
+@@ -28,7 +29,7 @@ _VEC = 8
+ 
+ @cache_once
+ def _supports_clusters() -> bool:
+-    return torch.cuda.get_device_capability()[0] >= 10
++  return torch.cuda.get_device_capability()[0]>=9
+ 
+ 
+ @cache_once
+@@ -61,6 +62,30 @@ def _jit_module(
+     )
+ 
+ 
++def _ag_norm_launch_config(
++    hidden_size: int, num_tokens: int, num_push_blocks: int
++) -> tuple[int, int, bool]:
++    cluster_size, threads, prefetch = norm_residual_launch_config(
++        hidden_size=hidden_size, num_tokens=num_tokens
++    )
++    # Deterministic TP-uniform cluster cap (identical across all ranks; avoids
++    # per-GPU occupancy queries that can bin differently across TP peers).
++    max_cluster = (
++        8 if num_tokens <= 8 else (4 if num_tokens <= 16 else (2 if num_tokens <= 32 else 1))
++    )
++    if cluster_size > max_cluster:
++        cluster_size = max_cluster
++        threads, prefetch = _cluster_launch_config(
++            hidden_size, num_tokens, cluster_size
++        )
++    while cluster_size > 1 and num_tokens * cluster_size > num_push_blocks:
++        cluster_size //= 2
++        threads, prefetch = _cluster_launch_config(
++            hidden_size, num_tokens, cluster_size
++        )
++    return cluster_size, threads, prefetch
++
++
+ def all_gather_norm_residual_supported(
+     comm: Optional[CustomAllReduceV2], num_tokens: int, hidden_size: int
+ ) -> bool:
+@@ -81,8 +106,8 @@ def all_gather_norm_residual_supported(
+     if not _supports_clusters():
+         return False
+     try:
+-        cluster_size, _, _ = norm_residual_launch_config(
+-            hidden_size=hidden_size, num_tokens=num_tokens
++        cluster_size, _, _ = _ag_norm_launch_config(
++            hidden_size, num_tokens, comm.config.num_push_blocks
+         )
+     except RuntimeError:
+         return False
+@@ -106,7 +131,9 @@ def all_gather_norm_residual(
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """Return BF16 normalized output and FP32 residual for the gathered branch."""
+     num_tokens, hidden_size = stream.shape
+-    config = norm_residual_launch_config(hidden_size=hidden_size, num_tokens=num_tokens)
++    config = _ag_norm_launch_config(
++        hidden_size, num_tokens, comm.config.num_push_blocks
++    )
+     output = torch.empty(
+         num_tokens, hidden_size, dtype=torch.bfloat16, device=stream.device
+     )
+diff --git a/python/sglang/kernels/ops/communication/peer_embedding.py b/python/sglang/kernels/ops/communication/peer_embedding.py
+new file mode 100644
+index 0000000000..cd223ba725
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/peer_embedding.py
+@@ -0,0 +1,139 @@
++import torch
++import torch.distributed as dist
++import triton
++import triton.language as tl
++from sglang.kernels.ops.communication.all_reduce import IPCManager
++
++
++@triton.jit
++def _gather(
++    ids,
++    shards,
++    ranges,
++    output,
++    n_tokens,
++    first_row,
++    fill,
++    H: tl.constexpr,
++    RANKS: tl.constexpr,
++    BLOCK: tl.constexpr,
++    BLK: tl.constexpr,
++):
++    row, col = tl.program_id(0).to(tl.int64), tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    if BLK > 1 and row % BLK:
++        tl.store(output + row * H + col, tl.load(fill + col, mask=col < H, other=0.0), mask=col < H)
++        return
++    idx = row // BLK if BLK > 1 else first_row + row
++    token = tl.load(ids + idx, mask=idx < n_tokens, other=-1)
++    rank = tl.arange(0, RANKS)
++    limits = ranges + 5 * rank
++    original_start = tl.load(limits)
++    original = (original_start <= token) & (token < tl.load(limits + 1))
++    added_start = tl.load(limits + 2)
++    added = (added_start <= token) & (token < tl.load(limits + 3))
++    owner = tl.max(tl.where(original | added, rank, -1), axis=0)
++    local_id = tl.sum(
++        tl.where(
++            original,
++            token - original_start,
++            tl.where(added, token - added_start + tl.load(limits + 4), 0),
++        ),
++        axis=0,
++    )
++    source = tl.load(shards + tl.maximum(owner, 0)).to(tl.pointer_type(tl.bfloat16))
++    val = tl.load(
++        source + local_id.to(tl.int64) * H + col, mask=(owner >= 0) & (col < H), other=0.0
++    )
++    tl.store(output + row * H + col, tl.where(val == 0, 0.0, val), mask=col < H)
++
++
++class PeerEmbedding:
++    def __init__(self, weight, bounds, group, rank, world):
++        self.manager = IPCManager()
++        self.weight = weight
++        handles = self.manager.batch_get_handles([weight.data_ptr()])
++        lo = [(list(handle), int(offset)) for handle, offset in handles], bounds
++        gathered = [None] * world
++        dist.all_gather_object(gathered, lo, group=group)
++        pt = [
++            weight.data_ptr() if i == rank else self.manager.batch_open_handles(handle)[0]
++            for i, (handle, _) in enumerate(gathered)
++        ]
++        self.ptrs = torch.tensor(pt, device=weight.device, dtype=torch.uint64)
++        self.bounds = torch.tensor(
++            [v for _, v in gathered], device=weight.device, dtype=torch.int64
++        )
++        self.rank, self.world, self.h, self._fid = rank, world, weight.shape[1], None
++
++    def _run(self, g, ids, out, n, fr, fill, blk):
++        bl = min(2048, triton.next_power_of_2(self.h))
++        _gather[g, triton.cdiv(self.h, bl)](
++            ids,
++            self.ptrs,
++            self.bounds,
++            out,
++            n,
++            fr,
++            fill,
++            H=self.h,
++            RANKS=self.world,
++            BLOCK=bl,
++            BLK=blk,
++        )
++
++    def __call__(self, ids):
++        ro = triton.cdiv(ids.numel(), self.world)
++        re = self.weight.new_empty((ro, self.h))
++        self._run(ro, ids, re, ids.numel(), self.rank * ro, re, 1)
++        return re
++
++    def block(self, ids, fid, bsz, norm=None):
++        if self._fid != fid:
++            r = self.weight.new_empty((1, self.h))
++            self._run(
++                1, torch.tensor([fid], device=self.weight.device, dtype=torch.int64), r, 1, 0, r, 1
++            )
++            self._fid, self._frow = fid, r[0]
++        if ids is None:
++            return
++        bs = ids.numel()
++        out = self.weight.new_empty((bs, bsz, self.h))
++        if bs:
++            self._run(bs * bsz, ids.contiguous().view(-1), out, bs, 0, self._frow, bsz)
++        return norm(out) if norm else out
++
++
++def prepare_peer_embedding(embed, group, attr="_sp_peer_embedding", mask_id=None):
++    src = embed._embedding if hasattr(embed, "_embedding") and hasattr(embed, "_norm") else embed
++    try:
++        we, sh, tp, od = src.weight, src.shard_indices, src.tp_size, src.output_dtype
++    except AttributeError:
++        return
++    co, w = getattr(group, "ca_comm", None), group.world_size
++    if (
++        co is None
++        or co.disabled
++        or sh is None
++        or w != tp
++        or not we.is_cuda
++        or we.dtype != torch.bfloat16
++        or od not in (None, we.dtype)
++        or not we.is_contiguous()
++        or w & w - 1
++    ):
++        return
++    bo = (
++        sh.org_vocab_start_index,
++        sh.org_vocab_end_index,
++        sh.added_vocab_start_index,
++        sh.added_vocab_end_index,
++        sh.num_org_elements_padded,
++    )
++    pe = (
++        getattr(src, "_sp_peer_embedding", None)
++        or getattr(embed, attr, None)
++        or PeerEmbedding(we.detach(), bo, group.cpu_group, group.rank_in_group, w)
++    )
++    if mask_id is not None:
++        pe.block(None, int(mask_id), 1)
++    setattr(embed, attr, pe)
+diff --git a/python/sglang/kernels/ops/communication/sp_collective_gemm.py b/python/sglang/kernels/ops/communication/sp_collective_gemm.py
+index b28786a5d4..81a535b97a 100644
+--- a/python/sglang/kernels/ops/communication/sp_collective_gemm.py
++++ b/python/sglang/kernels/ops/communication/sp_collective_gemm.py
+@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Callable
+ 
+ import torch
+ import torch.distributed as dist
++import triton
++import triton.language as tl
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+@@ -80,7 +82,7 @@ def _tensor(x):
+     )
+ 
+ 
+-def _check_inputs(x, weight, group):
++def _check_inputs(x,weight,group,*,sm_majors=(10,)):
+     if (
+         not x.is_cuda
+         or x.ndim != 2
+@@ -96,7 +98,7 @@ def _check_inputs(x, weight, group):
+         raise ValueError(
+             "CUTLASS SP requires CUDA bf16/fp16 [M,K], contiguous [N,K], K%8=N%128=0"
+         )
+-    if torch.cuda.get_device_capability(x.device)[0] != 10:
++    if torch.cuda.get_device_capability(x.device)[0] not in sm_majors:
+         raise ValueError("CUTLASS SP collectives require NVLink Blackwell GPUs")
+     world = dist.get_world_size(group)
+     if world not in (2, 4, 8):
+@@ -111,23 +113,18 @@ def _all_gather_matmul_cublas(
+     rank: int,
+     rows: int,
+     out: torch.Tensor,
++    padded:int=0,
+ ) -> None:
+-    """Overlap peer copies with per-shard GEMMs using cuStreamWaitValue32."""
+     import cuda.bindings.driver as cuda
+ 
+-    padded, k = local.shape
++    padded,k=padded or len(local),local.shape[1]
+     gathered = ws.gathered[: padded * ws.world]
+     main = torch.cuda.current_stream()
+-    # Protect the previous invocation's peer reads, then publish the new shard.
+-    ws.handle.barrier(channel=0)
+-    ws.storage[:padded].copy_(local)
+-    ws.flags.zero_()
++    if local.data_ptr()!=ws.storage.data_ptr(): ws.storage[:len(local)].copy_(local)
+     ws.handle.barrier(channel=0)
+     # Capture the staging dependency before GEMMs wait on the copy stream.
+     ws.copy_stream.wait_stream(main)
+     size = padded * k * local.element_size()
+-    flag_base = ws.flags.data_ptr()
+-    flag_bytes = ws.flags.element_size()
+     with torch.cuda.stream(ws.copy_stream):
+         stream = cuda.CUstream(ws.copy_stream.cuda_stream)
+         for step in range(1, ws.world):
+@@ -140,28 +137,16 @@ def _all_gather_matmul_cublas(
+             )
+             if status != cuda.CUresult.CUDA_SUCCESS:
+                 raise RuntimeError(f"SP cuBLAS peer copy failed: {status}")
+-            # Default flags fence the peer copy's writes before publishing readiness.
+-            (status,) = cuda.cuStreamWriteValue32(
+-                stream, cuda.CUdeviceptr(flag_base + peer * flag_bytes), 1, 0
+-            )
+-            if status != cuda.CUresult.CUDA_SUCCESS:
+-                raise RuntimeError(f"SP cuBLAS readiness flag set failed: {status}")
++            ws.copied[peer].record(ws.copy_stream)
++        ws.handle.barrier(channel=0)
+     weight_t = weight.t()
+-    main_stream = cuda.CUstream(main.cuda_stream)
+     for step in range(ws.world):
+         peer = (rank + step) % ws.world
+         if step:
+-            (status,) = cuda.cuStreamWaitValue32(
+-                main_stream,
+-                cuda.CUdeviceptr(flag_base + peer * flag_bytes),
+-                1,
+-                cuda.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_EQ,
+-            )
+-            if status != cuda.CUresult.CUDA_SUCCESS:
+-                raise RuntimeError(f"SP cuBLAS readiness wait failed: {status}")
++            main.wait_event(ws.copied[peer])
+         # Keep communication padded, but write valid rows directly to compact output.
+         # The local shard is already staged; only remote shards need gathering.
+-        torch.mm(
++        _mm_fp32_split(
+             ws.storage[:rows]
+             if step == 0
+             else gathered[peer * padded : peer * padded + rows],
+@@ -170,6 +155,390 @@ def _all_gather_matmul_cublas(
+         )
+     main.wait_stream(ws.copy_stream)
+ 
++_cublas_ag_workspaces = {}
++
++
++def _peer_groups(rank, world, max_g):
++    out = []
++    for a, b in ((rank + 1, world), (0, rank)):
++        while a < b:
++            c = min(a + max_g, b)
++            out.append((a, c))
++            a = c
++    return out
++
++
++def all_gather_matmul_cublas(x, weight, group, *, capacity_rows=0, alt=None):
++    import cuda.bindings.driver as cuda
++
++    wo, ra = _check_inputs(x, weight, group, sm_majors=(9, 10))
++    ro, k = x.shape
++    padded = -(-ro // _TILE_M) * _TILE_M
++    pool = _cublas_ag_workspaces.setdefault((group, k, x.dtype, x.device), [])
++    ws = next((w for w in pool if w.capacity >= padded), None)
++    if ws is None:
++        from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
++            SPCollectiveGemmWorkspace,
++        )
++
++        ws = SPCollectiveGemmWorkspace(
++            "ag", group, max(padded, capacity_rows), k, x.dtype, x.device
++        )
++        ws.hp_stream = torch.cuda.Stream(device=x.device, priority=-1)
++        pool.append(ws)
++    buf, h, ch = (alt[0], alt[1], 2) if alt is not None else (ws.storage[:ro], ws.handle, 0)
++    if x.data_ptr() != buf.data_ptr():
++        buf.copy_(x)
++    ma, css = torch.cuda.current_stream(), ws.hp_stream
++    sb = wo > 1 and not torch.cuda.is_current_stream_capturing() and h.signal_pad_size >= 1280
++    if sb:
++        from sglang.srt.layers.muse_spark_kernels import r6_moe
++
++        op, sm = r6_moe.build().memop, ws.__dict__.setdefault("_sb", {})
++        sd = sm.get(ch)
++        if sd is None or sd[0] is not h:
++            o = 1024 + ch * 64
++            sm[ch] = sd = [
++                h,
++                0,
++                [int(h.signal_pad_ptrs[p]) + o + 4 * ra for p in range(wo) if p != ra],
++                int(h.signal_pad_ptrs[ra]) + o,
++            ]
++        sd[1] = ep = sd[1] + 1 & 0xFFFFFFFF
++        for ad in sd[2]:
++            op(ad, ep, False)
++    elif ro > 1024:
++        h.barrier(channel=ch)
++    css.wait_stream(ma)
++    sz = ro * k * x.element_size()
++    ga = ws.gathered[: ro * wo]
++    gb = ga.data_ptr()
++    gr = _peer_groups(ra, wo, 1 if ro >= 640 else 2)
++    with torch.cuda.stream(css):
++        if not sb and ro <= 1024:
++            h.barrier(channel=ch)
++        cs = cuda.CUstream(css.cuda_stream)
++        for lo, hi in gr:
++            for p in range(lo, hi):
++                if sb:
++                    op(sd[3] + 4 * p, ep, True)
++                (st,) = cuda.cuMemcpyDtoDAsync(gb + p * sz, h.buffer_ptrs[p], sz, cs)
++                if st != cuda.CUresult.CUDA_SUCCESS:
++                    raise RuntimeError(f"SP cuBLAS peer copy failed: {st}")
++            ws.copied[lo].record(css)
++    out, wt = x.new_empty((ro * wo, weight.shape[0])), weight.t()
++    _mm_fp32_split(buf, wt, out=out[ra * ro : (ra + 1) * ro])
++    for lo, hi in gr:
++        ma.wait_event(ws.copied[lo])
++        _mm_fp32_split(ga[lo * ro : hi * ro], wt, out=out[lo * ro : hi * ro])
++    ma.wait_stream(css)
++    return out
++
++
++class RowParallelWeightGather:
++    """Double-buffered, layer-pipelined o_proj weight gather for SP prefill.
++
++    Stores each rank's local ``[N, K_local]`` o_proj shards in a single
++    symmetric-memory stack (rebinding ``linear.weight.data`` in place for zero
++    extra weight VRAM) and prefetches the full ``[N, world * K_local]`` weight
++    into a 2-slot 256 MiB scratch buffer via zero-SM ``cuMemcpy2DAsync`` on a
++    dedicated copy stream overlapped with layer compute.
++    """
++
++    def __init__(self, weights, group, max_rows):
++        import cuda.bindings.driver as cuda
++        import torch.distributed._symmetric_memory as symm_mem
++        from sglang.srt.utils.common import temp_set_env
++
++        n, kl = weights[0].shape
++        dt, de = weights[0].dtype, weights[0].device
++        elem_size = weights[0].element_size()
++        self.num_layers = len(weights)
++        self.world = dist.get_world_size(group)
++        self.rank = dist.get_rank(group)
++        self.max_rows = max_rows
++
++        # Rebind local o_proj shards into a single NVLink-readable symmetric
++        # stack without multicast VA mappings (0 MiB net extra weight memory).
++        with temp_set_env(TORCH_SYMM_MEM_DISABLE_MULTICAST="1"):
++            self.wstack = symm_mem.empty(
++                (self.num_layers, n, kl), dtype=dt, device=de
++            )
++            self.wstack_handle = symm_mem.rendezvous(self.wstack, group)
++        for la, we in enumerate(weights):
++            self.wstack[la].copy_(we.data)
++            we.data = self.wstack[la]
++        torch.cuda.empty_cache()
++
++        # 2-slot double buffer: 2 * [8192, 8, 1024] BF16 = 256 MiB total
++        # (replaces 62 * 128 MiB = 7,936 MiB permanent replication -> -7,680 MiB).
++        self.gw = torch.empty((2, n, self.world, kl), dtype=dt, device=de)
++        self._gw_views = tuple(
++            self.gw[b].view(n, self.world * kl).t() for b in range(2)
++        )
++        self._wgather_stream = torch.cuda.Stream(device=de, priority=-1)
++        self._cu_stream = cuda.CUstream(self._wgather_stream.cuda_stream)
++        self._cu_memcpy2d = cuda.cuMemcpy2DAsync
++        self._cu_ok = cuda.CUresult.CUDA_SUCCESS
++        self._w_ready = [torch.cuda.Event(), torch.cuda.Event()]
++        self._w_done = [torch.cuda.Event(), torch.cuda.Event()]
++        self._in_flight = [False, False]
++        self._slot_layer = [-1, -1]
++        self._pending_done = [False, False]
++        self._bcg_armed = [False, False]
++        self._active = False
++        self._skip_last = False
++
++        # Pre-build 2D DMA descriptors per layer (remote peers first, local last).
++        row_bytes = kl * elem_size
++        layer_bytes = n * row_bytes
++        dst_pitch = self.world * row_bytes
++        w_ptrs = [int(p) for p in self.wstack_handle.buffer_ptrs]
++        gw_ptrs = (self.gw[0].data_ptr(), self.gw[1].data_ptr())
++        peer_order = tuple(
++            (self.rank + 1 + step) % self.world for step in range(self.world)
++        )
++        copies = []
++        for la in range(self.num_layers):
++            dst_base = gw_ptrs[la & 1]
++            la_off = la * layer_bytes
++            layer_cps = []
++            for p in peer_order:
++                cp = cuda.CUDA_MEMCPY2D()
++                cp.srcMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
++                cp.dstMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
++                cp.srcDevice = w_ptrs[p] + la_off
++                cp.srcPitch = row_bytes
++                cp.dstDevice = dst_base + p * row_bytes
++                cp.dstPitch = dst_pitch
++                cp.WidthInBytes = row_bytes
++                cp.Height = n
++                layer_cps.append(cp)
++            copies.append(tuple(layer_cps))
++        self._copies = tuple(copies)
++
++        self.gathered = symm_mem.empty(
++            (max_rows, self.world * kl), dtype=dt, device=de
++        )
++        self.gathered_handle = symm_mem.rendezvous(self.gathered, group)
++        pt = [int(ptr) for ptr in self.gathered_handle.buffer_ptrs]
++        self.owners = torch.tensor(pt + [0] * (8 - len(pt)), dtype=torch.int64)
++        self.push_offsets = (
++            (self.owners[: self.world] - self.gathered.data_ptr())
++            // self.gathered.element_size()
++            + self.rank * kl
++        ).to(de)
++        self.rows_stored = 0
++        self.rows_stored_dev = torch.zeros((1,), dtype=torch.int32, device=de)
++        self.defer = False
++        for ud in (False, True):
++            _push_rows_kernel[(1,)](
++                self.gathered,
++                self.gathered,
++                self.push_offsets,
++                self.rows_stored_dev,
++                0,
++                0,
++                1,
++                self.gathered.stride(0),
++                0,
++                K=kl,
++                BLOCK=8,
++                DEV=ud,
++                num_warps=4,
++            )
++        # Synchronizes both gathered init and local wstack copies across all ranks.
++        self.gathered_handle.barrier(channel=0)
++
++    def weight_view(self, layer: int) -> torch.Tensor:
++        return self._gw_views[layer & 1]
++
++    def _launch_copy(self, layer: int) -> None:
++        for cp in self._copies[layer]:
++            (st,) = self._cu_memcpy2d(cp, self._cu_stream)
++            if st != self._cu_ok:
++                raise RuntimeError(f"SP o_proj weight gather copy failed: {st}")
++
++    def prefetch(self, layer: int) -> None:
++        if layer < 0 or layer >= self.num_layers:
++            return
++        slot = layer & 1
++        if self._in_flight[slot] and self._slot_layer[slot] == layer:
++            return
++        self._wgather_stream.wait_event(self._w_done[slot])
++        self._launch_copy(layer)
++        self._w_ready[slot].record(self._wgather_stream)
++        self._in_flight[slot] = True
++        self._slot_layer[slot] = layer
++
++    def prefetch_next(self, layer: int) -> None:
++        nxt = layer + 1
++        if nxt >= self.num_layers or (
++            self._skip_last and nxt == self.num_layers - 1
++        ):
++            return
++        self.prefetch(nxt)
++
++    def wait_ready(self, layer: int) -> None:
++        slot = layer & 1
++        if not self._in_flight[slot] or self._slot_layer[slot] != layer:
++            self.prefetch(layer)
++        torch.cuda.current_stream().wait_event(self._w_ready[slot])
++        self._in_flight[slot] = False
++
++    def mark_done(self, layer: int) -> None:
++        slot = layer & 1
++        self._w_done[slot].record(torch.cuda.current_stream())
++        self._pending_done[slot] = False
++
++    def mark_done_if_pending(self, layer: int) -> None:
++        slot = layer & 1
++        if self._pending_done[slot]:
++            self._w_done[slot].record(torch.cuda.current_stream())
++            self._pending_done[slot] = False
++
++    def begin_forward(self, *, skip_last: bool = False) -> None:
++        main = torch.cuda.current_stream()
++        # Order slot reuse after any prior compute (including replayed CUDA graphs).
++        self._w_done[0].record(main)
++        self._w_done[1].record(main)
++        self._in_flight[0] = self._in_flight[1] = False
++        self._slot_layer[0] = self._slot_layer[1] = -1
++        self._pending_done[0] = self._pending_done[1] = False
++        self._bcg_armed[0] = self._bcg_armed[1] = False
++        self._active = True
++        self._skip_last = skip_last
++        self.prefetch(0)
++
++    def end_forward(self) -> None:
++        main = torch.cuda.current_stream()
++        for slot in (0, 1):
++            if self._in_flight[slot]:
++                main.wait_event(self._w_ready[slot])
++                self._in_flight[slot] = False
++            if self._pending_done[slot]:
++                self._w_done[slot].record(main)
++                self._pending_done[slot] = False
++        self._active = False
++        self._skip_last = False
++
++    def bcg_prepare_layer(self, layer: int) -> None:
++        """Eager break hook before attention in breakable prefill CUDA graphs.
++
++        Pipelined 1 layer ahead across eager attention breaks so layers 1..N-1
++        overlap the 0.28 ms 112 MiB o_proj weight DMA behind the preceding
++        captured segment (o_proj + MoE + next qkv) instead of exposing ~200 us
++        of stall per short SWA attention layer (T=1024..2048).
++        """
++        main = torch.cuda.current_stream()
++        slot = layer & 1
++        if layer == 0:
++            self._w_done[0].record(main)
++            self._w_done[1].record(main)
++            self._in_flight[0] = self._in_flight[1] = False
++            self._slot_layer[0] = self._slot_layer[1] = -1
++            self.prefetch(0)
++            if self.num_layers > 1:
++                self.prefetch(1)
++        else:
++            self._w_done[(layer - 1) & 1].record(main)
++            if not (self._in_flight[slot] and self._slot_layer[slot] == layer):
++                self._w_done[slot].record(main)
++                self.prefetch(layer)
++            if layer + 1 < self.num_layers:
++                self.prefetch(layer + 1)
++        self._bcg_armed[slot] = True
++
++    def bcg_finish_layer(self, layer: int) -> None:
++        """Eager break hook after attention, right before captured o_proj segment."""
++        slot = layer & 1
++        torch.cuda.current_stream().wait_event(self._w_ready[slot])
++        self._in_flight[slot] = False
++
++
++@triton.jit(do_not_specialize=["row0", "m", "rows", "n"])
++def _push_rows_kernel(
++    x_ptr,
++    dst_ptr,
++    offsets_ptr,
++    sto_ptr,
++    row0,
++    m,
++    rows,
++    ld,
++    n,
++    K: tl.constexpr,
++    BLOCK: tl.constexpr,
++    DEV: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    if DEV:
++        sto = tl.load(sto_ptr)
++        if (pid + 1) * BLOCK <= sto:
++            return
++        g = pid * BLOCK + tl.arange(0, BLOCK)[:, None]
++        mask = (g >= sto) & (g < m)
++    else:
++        g = row0 + pid * BLOCK + tl.arange(0, BLOCK)[:, None]
++        mask = g < m
++    c = tl.arange(0, K)[None, :]
++    v = tl.load(x_ptr + g * K + c, mask=mask & (g < n), other=0.0)
++    tl.store(
++        dst_ptr + tl.load(offsets_ptr + g // rows, mask=mask) + g % rows * ld + c, v, mask=mask
++    )
++
++
++def matmul_reduce_scatter_weight_gather(x, state, layer, m=0):
++    n, kl = x.shape
++    m = m or n
++    ro = m // state.world
++    cap = torch.cuda.is_current_stream_capturing()
++    sto = 0 if cap else state.rows_stored
++    state.rows_stored = 0
++    if cap or sto < m:
++        _push_rows_kernel[(triton.cdiv(m - sto, 8),)](
++            x,
++            state.gathered,
++            state.push_offsets,
++            state.rows_stored_dev,
++            sto,
++            m,
++            ro,
++            state.gathered.stride(0),
++            n,
++            K=kl,
++            BLOCK=8,
++            DEV=cap,
++            num_warps=4,
++        )
++    state.gathered_handle.barrier(channel=0)
++    state.rows_stored_dev.zero_()
++    w = state.weight_view(layer)
++    if cap:
++        state._bcg_armed[layer & 1] = False
++        if state.defer:
++            return state.gathered[:ro], w
++        return _mm_fp32_split(state.gathered[:ro], w)
++    state.wait_ready(layer)
++    if state._active:
++        state.prefetch_next(layer)
++    if state.defer:
++        state._pending_done[layer & 1] = True
++        return state.gathered[:ro], w
++    out = _mm_fp32_split(state.gathered[:ro], w)
++    state.mark_done(layer)
++    return out
++
++
++def _mm_fp32_split(a, b, out=None):
++    fl = torch.backends.cuda.matmul
++    pr, fl.allow_bf16_reduced_precision_reduction = fl.allow_bf16_reduced_precision_reduction, False
++    try:
++        from sglang.srt.layers.muse_spark_kernels import lookup
++
++        return (lookup("lt_mm", a.shape[0]) or torch.mm)(a, b, out=out)
++    finally:
++        fl.allow_bf16_reduced_precision_reduction = pr
+ 
+ def all_gather_matmul(
+     x,
+@@ -208,6 +577,7 @@ def all_gather_matmul(
+     gathered = ws.gathered[: padded * world]
+     if backend == "cublas":
+         out = x.new_empty((rows * world, n))
++        ws.handle.barrier(channel=0)
+         _all_gather_matmul_cublas(local, weight, ws, rank, rows, out)
+         return out
+ 
+diff --git a/python/sglang/kernels/ops/gemm/muse_spark_decode_gemm_sm90.py b/python/sglang/kernels/ops/gemm/muse_spark_decode_gemm_sm90.py
+new file mode 100644
+index 0000000000..62f53c9003
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/muse_spark_decode_gemm_sm90.py
+@@ -0,0 +1,207 @@
++"""Persistent SM90 WGMMA decode GEMM (paired pre_expert_proj + router_split2).
++
++Computes both this rank's ``[M, 512]`` BF16 slice of ``pre_expert_proj``
++(written directly via ``multimem.st`` into the CustomAllReduceV2 Lamport push
++plane when ``push`` is supplied) and ``[M, 2 * num_experts]`` FP32 ``[hi; lo]``
++router logits in a single persistent Hopper WGMMA launch, reusing the SMEM
++``hidden_states`` TMA tile and prefetching weights ahead of ``PDLWaitPrimary``.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional, Tuple, Union
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, cuda_stubs_dir, load_jit
++from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++from sglang.srt.environ import envs
++
++if TYPE_CHECKING:
++    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
++        CustomAllReduceV2,
++    )
++
++PAIR_MAX_TOKENS = 256
++PAIR_MAX_TOKENS_EXTENDED = 1024
++
++# (max_m, cluster_split_kg1, kg2_max_m[, cluster_split_kg2])
++# Calibrated against live 1xH200 crossovers (v4_gate_and_crossovers.json).
++_DG_ROUTES = {
++    (2304, 8192): (192, 3, 32),
++    (512, 8192): (64, 8, 32),
++    (1024, 4096): (256, 4, 48),
++    (8192, 1024): (192, 1, 64),
++    (256, 8192): (96, 8, 32),
++    (1280, 8192): (64, 4, 64),
++    (7168, 8192): (16, 1, 16),
++}
++_DG_PAIRS = {
++    (512, 8192): (PAIR_MAX_TOKENS, 6, 32, 4),
++}
++_DG_PUSH_ROWS = {
++    (1024, 4096): 256,
++}
++
++
++_PAIR_MAX_TOKENS = (
++    PAIR_MAX_TOKENS_EXTENDED
++    if envs.SGLANG_MUSE_DECODE_GEMM_EXTEND.get()
++    else PAIR_MAX_TOKENS
++)
++
++
++def _pair_max_tokens() -> int:
++    return _PAIR_MAX_TOKENS
++
++
++def _pair_schedule_sm90(m: int) -> Tuple[int, int, int]:
++    """Return (tm, ns, kg) for paired (512, 8192) on 132-SM Hopper H200.
++
++    For ``M <= 256``, keeps the stock non-tiled (``tm = 0``, ``gridDim.z == 1``)
++    schedule (``ns = 4, kg = 2`` for ``M <= 32``; ``ns = 6, kg = 1`` for
++    ``33 <= M <= 256``) with zero split-K regression. For ``M > 256`` up to
++    ``1024``, activates ``gridDim.z = ceil(m / tm)`` M-tiling with ``ns in {1, 2}``
++    (measured 1.31x-1.83x on H200) so Blueprint B's 310-launch elimination and
++    direct NVLS multicast push cover AgentX ``B = 48/64/96/128``.
++    """
++    if m <= 32:
++        return 0, 4, 2
++    if m <= 256:
++        return 0, 6, 1
++    if m <= 512:
++        return 128, 2, 1
++    if m <= 768:
++        return 192, 2, 1
++    return 128, 1, 1
++
++
++@cache_once
++def _decode_gemm_module():
++    return load_jit(
++        "decode_gemm_sm90",
++        cuda_files=["gemm/decode_gemm_sm90.cuh"],
++        cuda_wrappers=[("run", "sglang::DecodeGemmSm90::run")],
++        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
++        extra_dependencies=["cutlass"],
++    )
++
++
++def precompile_decode_gemm_sm90() -> None:
++    """Compile and cache the SM90 paired decode GEMM module before serving."""
++    if (
++        torch.version.hip is None
++        and torch.cuda.is_available()
++        and torch.cuda.get_device_capability()[0] == 9
++    ):
++        _decode_gemm_module()
++
++
++def decode_gemm_sm90_supported(
++    x: torch.Tensor,
++    w: torch.Tensor,
++    w2: Optional[torch.Tensor] = None,
++    push: Optional[CustomAllReduceV2] = None,
++    out: Optional[torch.Tensor] = None,
++) -> bool:
++    """Return True if ``decode_gemm_sm90`` can run on these operands."""
++    route = (_DG_ROUTES if w2 is None else _DG_PAIRS).get(tuple(w.shape))
++    if route is None:
++        return False
++    if w2 is not None and tuple(w.shape) == (512, 8192):
++        cap = _pair_max_tokens()
++    else:
++        cap = route[0] if push is None else _DG_PUSH_ROWS.get(tuple(w.shape), route[0])
++    w2_ = w if w2 is None else w2
++    if not (
++        x.dim() == 2
++        and 0 < x.shape[0] <= cap
++        and x.is_cuda
++        and x.shape[1] == w.shape[1]
++        and w2_.shape == w.shape
++        and all(
++            t.dtype == torch.bfloat16
++            and t.stride(1) == 1
++            and t.stride(0) % 8 == 0
++            and t.data_ptr() % 16 == 0
++            for t in (x, w, w2_)
++        )
++        and (
++            out is None
++            or (
++                out.is_contiguous()
++                and out.shape == (x.shape[0], w.shape[0])
++                and out.dtype == x.dtype
++                and out.data_ptr() % 16 == 0
++            )
++        )
++        and torch.version.hip is None
++        and torch.cuda.get_device_capability(x.device)[0] == 9
++        and not torch.compiler.is_compiling()
++        and not is_batch_invariant_mode_enabled()
++    ):
++        return False
++    if push is not None:
++        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
++            CustomAllReduceV2,
++        )
++
++        if not (
++            isinstance(push, CustomAllReduceV2)
++            and not push.disabled
++            and push.has_multicast
++            and push.world_size >= 2
++            and x.shape[0] * w.shape[0] * push.world_size * 2 <= push.max_push_size
++        ):
++            return False
++    return True
++
++
++def decode_gemm_sm90(
++    x: torch.Tensor,
++    w: torch.Tensor,
++    w2: Optional[torch.Tensor] = None,
++    push: Optional[CustomAllReduceV2] = None,
++    out: Optional[torch.Tensor] = None,
++    *,
++    skip_y: bool = False,
++    tm_override: Optional[int] = None,
++    ns_override: Optional[int] = None,
++    kg_override: Optional[int] = None,
++) -> Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
++    """Run SM90 paired or single decode WGMMA, returning None if unsupported."""
++    if not decode_gemm_sm90_supported(x, w, w2=w2, push=push, out=out):
++        return None
++    route = (_DG_ROUTES if w2 is None else _DG_PAIRS)[tuple(w.shape)]
++    w2_ = w if w2 is None else w2
++    y = x.new_empty(x.shape[0], w.shape[0]) if out is None else out
++    y2 = y if w2 is None else torch.empty_like(y, dtype=torch.float32)
++    if (
++        w2 is not None
++        and tuple(w.shape) == (512, 8192)
++        and envs.SGLANG_MUSE_DECODE_GEMM_EXTEND.get()
++    ):
++        tm, ns, kg = _pair_schedule_sm90(x.shape[0])
++    else:
++        tm = 0
++        kg = 2 if x.shape[0] <= (route + (0,))[2] else 1
++        ns = route[3] if kg == 2 and len(route) > 3 else route[1]
++    if tm_override is not None:
++        tm = int(tm_override)
++    if ns_override is not None:
++        ns = int(ns_override)
++    if kg_override is not None:
++        kg = int(kg_override)
++    _decode_gemm_module().run(
++        x,
++        w,
++        y,
++        w2_,
++        y2,
++        ns,
++        kg,
++        push.obj if push is not None else None,
++        tm,
++        bool(skip_y and push is not None),
++    )
++    return y if w2 is None else (y, y2)
+diff --git a/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual.py b/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual.py
+index 8d0b813897..a5b574f1df 100644
+--- a/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual.py
++++ b/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual.py
+@@ -455,6 +455,10 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
+             **self.jit_kernel_kwargs(branch_dtype),
+             want_router=router_dtype is not None,
+             pre_norm_bf16=pre_norm_dtype is torch.bfloat16,
++            output=self.__dict__.pop("sp_output", None),
++            new_stream_out=stream if self.__dict__.pop("inplace_stream", False) else None,
++            rows=(landing := self.__dict__.pop("rows", None)),
++            cluster_size=None if landing is None else 1,
+         )
+ 
+     def jit_kernel_kwargs(self, branch_dtype: torch.dtype = torch.bfloat16) -> dict:
+diff --git a/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual_jit.py b/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual_jit.py
+index d843094dc2..c71e96389d 100644
+--- a/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual_jit.py
++++ b/python/sglang/kernels/ops/layernorm/muse_spark_norm_residual_jit.py
+@@ -77,6 +77,8 @@ def _cluster_num_threads(hidden_size: int, cluster_size: int) -> Optional[int]:
+ 
+ 
+ def _cluster_size_for_shape(hidden_size: int, num_tokens: int) -> int:
++    if torch.cuda.get_device_capability()[0] < 10:
++        return 1
+     cluster_size = cluster_size_for_num_tokens(num_tokens)
+     while cluster_size > 1 and _cluster_num_threads(hidden_size, cluster_size) is None:
+         cluster_size //= 2
+@@ -154,6 +156,7 @@ def fused_norm_residual(
+     router_out: Optional[torch.Tensor] = None,
+     launch_config: Optional[tuple[int, bool]] = None,
+     cluster_size: Optional[int] = None,
++    rows:Optional[torch.Tensor]=None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+     """Return ``(output, new_stream, router_out)`` for a ``[M, H]`` row batch.
+ 
+@@ -203,6 +206,7 @@ def fused_norm_residual(
+             raise ValueError("launch_config only applies to cluster_size=1")
+         if pre_norm_bf16:
+             raise ValueError("cluster kernel requires FP32 pre-norm input")
++    assert rows is None or cluster_size==1
+     module = _jit_module(hidden_size, num_threads, prefetch_weights, cluster_size)
+     fn = getattr(
+         module,
+@@ -222,5 +226,6 @@ def fused_norm_residual(
+         float(post_eps),
+         float(pre_eps),
+         bool(pre_norm_bf16),
++        0 if rows is None else rows.data_ptr(),
+     )
+     return output, new_stream_out, router_out
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_routing.py b/python/sglang/kernels/ops/moe/muse_spark_routing.py
+index 3bdfc60efa..8262e9235f 100644
+--- a/python/sglang/kernels/ops/moe/muse_spark_routing.py
++++ b/python/sglang/kernels/ops/moe/muse_spark_routing.py
+@@ -726,6 +726,15 @@ class FusedMuseSparkRouting(BaseFusedOp):
+         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
+         # backends that don't expect -1 expert ids never see them.
+         self.num_valid_tokens: Optional[torch.Tensor] = None
++        # When True, ``gating_output`` has width ``2 * num_experts`` ([hi; lo]
++        # FP32 split-2 halves) and is summed in registers inside the JIT kernel.
++        self.halves: bool = False
++
++    def _logits(self, gating_output: torch.Tensor) -> torch.Tensor:
++        if not self.halves:
++            return gating_output
++        half = gating_output.shape[1] // 2
++        return gating_output[:, :half] + gating_output[:, half:]
+ 
+     def set_local_expert_mapping(self, mapping: Optional[torch.Tensor]) -> None:
+         """Set the local expert mapping table for EP global→local remapping."""
+@@ -756,9 +765,13 @@ class FusedMuseSparkRouting(BaseFusedOp):
+             return True
+         # 128-bit row loads need num_experts % 4; the rest are static_asserts
+         # in routing.cuh that would otherwise fail at compile time.
++        width = gating_output.shape[-1]
++        if self.halves and width % 2 != 0:
++            return False
++        num_experts = width // 2 if self.halves else width
+         return (
+             1 <= topk <= 32
+-            and gating_output.shape[-1] % 4 == 0
++            and num_experts % 4 == 0
+             and self.router_score_normalization in ("sigmoid", "softmax")
+         )
+ 
+@@ -780,7 +793,19 @@ class FusedMuseSparkRouting(BaseFusedOp):
+         cap = self.sol_topk_out
+         if cap is not None and gating_output.shape[0] > cap.shape[0]:
+             cap = None
+-        gating = gating_output.float().contiguous()
++        if self.halves:
++            gating_full = (
++                gating_output
++                if (
++                    gating_output.dtype == torch.float32
++                    and gating_output.stride(1) == 1
++                    and gating_output.stride(0) % 4 == 0
++                )
++                else gating_output.float().contiguous()
++            )
++            gating = gating_full[:, : gating_full.shape[1] // 2]
++        else:
++            gating = gating_output.float().contiguous()
+         packed = (
+             torch.empty(
+                 (gating.shape[0], topk), dtype=torch.int32, device=gating.device
+@@ -800,6 +825,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
+             local_expert_mapping=self.local_expert_mapping,
+             num_valid_tokens=self.num_valid_tokens,
+             packed_topk_ids=packed,
++            halves=self.halves,
+         )
+         if want_packed:
+             return topk_weights, topk_ids, packed
+@@ -815,6 +841,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
+     ):
+         """PyTorch reference implementation."""
+         assert renormalize, "MuseSpark routing requires renormalize=True"
++        gating_output = self._logits(gating_output)
+         if self.router_output_multiplier is not None:
+             gating_output = gating_output * self.router_output_multiplier
+ 
+@@ -890,6 +917,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
+         with renormalize=False and ``_finalize`` does the scaling.
+         """
+         assert renormalize, "MuseSpark routing requires renormalize=True"
++        gating_output = self._logits(gating_output)
+         if self.router_output_multiplier is not None:
+             gating_output = gating_output * self.router_output_multiplier
+ 
+@@ -923,7 +951,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
+         if cap is not None and gating_output.shape[0] > cap.shape[0]:
+             cap = None
+         topk_weights, topk_ids, packed = fused_muse_spark_routing(
+-            gating_output.float().contiguous(),
++            self._logits(gating_output).float().contiguous(),
+             self.expert_bias,
+             topk,
+             self.route_scale,
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py b/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py
+index a7d1bc0c9c..8f21dbf463 100644
+--- a/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py
++++ b/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py
+@@ -70,8 +70,9 @@ def fused_muse_spark_routing_jit(
+     local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
+     num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
+     packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
++    halves: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+-    assert gating_output.dim() == 2 and gating_output.is_contiguous()
++    assert gating_output.dim() == 2 and gating_output.stride(1) == 1
+     assert gating_output.dtype == torch.float32
+     num_tokens, num_experts = gating_output.shape
+     assert bias.shape[0] == num_experts and bias.is_contiguous()
+@@ -107,6 +108,7 @@ def fused_muse_spark_routing_jit(
+         packed_view,
+         local_expert_mapping,
+         num_valid_tokens,
++        halves,
+         float(
+             router_output_multiplier if router_output_multiplier is not None else 1.0
+         ),
+diff --git a/python/sglang/srt/distributed/device_communicators/configs/custom_all_reduce_v2.py b/python/sglang/srt/distributed/device_communicators/configs/custom_all_reduce_v2.py
+index 26ffd5503d..d08b5ccb9d 100644
+--- a/python/sglang/srt/distributed/device_communicators/configs/custom_all_reduce_v2.py
++++ b/python/sglang/srt/distributed/device_communicators/configs/custom_all_reduce_v2.py
+@@ -306,7 +306,7 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
+         ),
+         8: config(
+             8,
+-            graph=(128.0 * KB, 128.0 * KB, 32.00 * MB, Range(512 * KB, 128 * MB)),
++            graph=(64.0*KB, 128.0*KB, 32.00*MB, Range(768*KB, 128*MB), 768*KB),
+             eager=(128.0 * KB, 128.0 * KB, 128.0 * MB, Range(0, 128 * MB)),
+         ),
+     }
+diff --git a/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py b/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py
+index 9ceed02e40..f9045a6a46 100644
+--- a/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py
++++ b/python/sglang/srt/distributed/device_communicators/custom_all_reduce_v2.py
+@@ -275,7 +275,8 @@ class CustomAllReduceV2:
+         push_bytes = push_num_slots * self.max_push_size
+         pull_bytes = self.max_pull_size  # 0 when the pull half is disabled
+         sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks if self.pull_enabled else 0
+-        total_bytes = push_bytes + pull_bytes + sem_bytes
++        row_bytes = pull_bytes
++        total_bytes = push_bytes + pull_bytes + sem_bytes + row_bytes
+         pull_offset = push_bytes
+         sem_offset = push_bytes + pull_bytes
+ 
+@@ -320,6 +321,8 @@ class CustomAllReduceV2:
+             mc_workspace=mc_at(0),
+         )
+         pull_plane = None
++        self._mc_stage = slabs[self.rank][pull_offset : pull_offset+pull_bytes] if self.pull_enabled else None
++        self.row_flags = slabs[self.rank][sem_offset+sem_bytes : total_bytes] if row_bytes else None
+         if self.pull_enabled:
+             pull_plane = PullPlane(
+                 self.rank,
+@@ -371,6 +374,28 @@ class CustomAllReduceV2:
+             eager=uncap(self.config.eager),
+         )
+ 
++    def mc_staging(self, shape, dtype, rows=False):
++        nb = shape[0] * shape[1] * dtype.itemsize
++        if (
++            self.disabled
++            or self._mc_stage is None
++            or nb > self._mc_stage.numel()
++            or not self._graph_mode_allowed
++        ):
++            return None
++        cfg = None if self.override_algo else self._pick_config(nb, self._can_use_graph())
++        return (
++            self._mc_stage[:nb].view(dtype).view(shape)
++            if cfg and (cfg.use_multicast or rows and self.has_multicast)
++            else None
++        )
++
++    def all_reduce_rows(self, input):
++        assert input.data_ptr() == self._mc_stage.data_ptr()
++        get_all_reduce_module(input.dtype, self.world_size).all_reduce(
++            self.obj, input, "2shot_pull_rows", None, True
++        )
++        return self.row_flags
+     def _can_use_graph(self) -> bool:
+         # `_graph_mode_allowed` is only set inside `capture()`, so the eager
+         # hot path never reaches the cudart capture query. During capture,
+@@ -400,7 +425,7 @@ class CustomAllReduceV2:
+ 
+     def should_custom_ar(self, inp: torch.Tensor) -> bool:
+         """Check if the input tensor is suitable for custom all-reduce."""
+-        if self.disabled:
++        if self.disabled or inp.dtype not in (torch.float16, torch.bfloat16):
+             return False
+         inp_size = inp.numel() * inp.element_size()
+         # custom allreduce requires input byte size to be multiples of 16
+diff --git a/python/sglang/srt/layers/communication/muse_spark_gemm_ag.py b/python/sglang/srt/layers/communication/muse_spark_gemm_ag.py
+index be859b407b..4ea92f0126 100644
+--- a/python/sglang/srt/layers/communication/muse_spark_gemm_ag.py
++++ b/python/sglang/srt/layers/communication/muse_spark_gemm_ag.py
+@@ -17,6 +17,8 @@ import torch
+ from sglang.kernels.ops.communication.muse_spark_all_gather import (
+     MAX_TOKENS,
+     all_gather,
++    all_gather_rms_norm,
++    projection_max_tokens,
+ )
+ 
+ if TYPE_CHECKING:
+@@ -42,7 +44,7 @@ def reserve_projection_workspace(comm: Optional[CustomAllReduceV2], n: int) -> N
+         and comm.world_size in (4, 8)
+         and n in (4096, 8192)
+     ):
+-        comm.reserve_push_capacity(MAX_TOKENS * n * 2)
++      comm.reserve_push_capacity(projection_max_tokens(comm.device)*n*2)
+ 
+ 
+ def gemm_local(
+@@ -56,6 +58,21 @@ def gemm_local(
+     return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+ 
+ 
++def gemm_ag_rms_norm(
++    comm: CustomAllReduceV2,
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    norm_weight: torch.Tensor,
++    eps: float,
++    out: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """``F.rms_norm(x @ weight.T, (N,), norm_weight, eps)`` fused into the gather."""
++    local = gemm_local(comm, x, weight)
++    if out is None:
++        out = torch.empty(x.shape[0], weight.shape[0], dtype=x.dtype, device=x.device)
++    return all_gather_rms_norm(comm, local, norm_weight, out, eps)
++
++
+ def gemm_ag(
+     comm: CustomAllReduceV2,
+     x: torch.Tensor,
+diff --git a/python/sglang/srt/layers/communication/sp_collective_gemm_workspace.py b/python/sglang/srt/layers/communication/sp_collective_gemm_workspace.py
+index ed365c1b3c..e3a04faced 100644
+--- a/python/sglang/srt/layers/communication/sp_collective_gemm_workspace.py
++++ b/python/sglang/srt/layers/communication/sp_collective_gemm_workspace.py
+@@ -30,8 +30,14 @@ class SPCollectiveGemmWorkspace:
+         import cutlass.torch as cutlass_torch
+         import torch.distributed._symmetric_memory as symm_mem
+ 
+-        # Power of two >= row_align, so capacity stays a whole number of M tiles.
+-        self.capacity = max(row_align, 1 << (rows - 1).bit_length())
++        # AG cuBLAS workspaces only need tile-row alignment (saves 144 MiB at
++        # 57344 tokens where 7168 otherwise rounds up to 8192); RS keeps pow2.
++        if kind == "ag":
++            self.capacity = max(
++                row_align, ((rows + row_align - 1) // row_align) * row_align
++            )
++        else:
++            self.capacity = max(row_align, 1 << (rows - 1).bit_length())
+         self.world = dist.get_world_size(group)
+         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
+         self.storage = symm_mem.empty(
+@@ -44,6 +50,7 @@ class SPCollectiveGemmWorkspace:
+             )
+             self.flags = torch.zeros(self.world, dtype=torch.int32, device=device)
+             self.copy_stream = torch.cuda.Stream(device=device)
++            self.copied = [torch.cuda.Event() for _ in range(self.world)]
+         else:
+             if not self.handle.multicast_ptr:
+                 raise RuntimeError(
+diff --git a/python/sglang/srt/layers/layernorm_sp.py b/python/sglang/srt/layers/layernorm_sp.py
+index 132715e40f..b82d6b77a2 100644
+--- a/python/sglang/srt/layers/layernorm_sp.py
++++ b/python/sglang/srt/layers/layernorm_sp.py
+@@ -39,10 +39,19 @@ from typing import Optional
+ 
+ import torch
+ 
++from sglang.kernels.ops.communication.sp_collective_gemm import (
++    RowParallelWeightGather,
++    _cublas_ag_workspaces,
++    _mm_fp32_split,
++    all_gather_matmul_cublas,
++    matmul_reduce_scatter_weight_gather,
++)
+ from sglang.srt.runtime_context import (
+     get_flags,
+     get_forward,
+     get_parallel,
++    get_platform,
++    get_schedule,
+ )
+ from sglang.srt.utils.common import ceil_align
+ 
+@@ -57,6 +66,18 @@ SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset({"Qwen3ForCausalL
+ def is_muse_spark_architecture(architecture: Optional[str]) -> bool:
+     return architecture in MUSE_SP_ARCHITECTURES
+ 
++HOPPER_SP_MIN_TOKENS = 1024
++
++
++def _hopper_sp_supported(model_config):
++    ar, pa = model_config.hf_config.architectures, get_parallel()
++    return bool(
++        ar
++        and is_muse_spark_architecture(ar[0])
++        and get_platform().is_sm90
++        and pa.tp_size == pa.moe_ep_size > 1
++        and (get_schedule().chunked_prefill_size or 0) > 0
++    )
+ 
+ def initialize_layernorm_sp(*, model_config) -> None:
+     """Materialize ``flags.sp.enabled``; runs once per worker after distributed
+@@ -68,12 +89,20 @@ def initialize_layernorm_sp(*, model_config) -> None:
+         and architectures[0] in SP_SUPPORTED_ARCHITECTURES
+     )
+ 
++    if not layernorm_sp_enabled() and _hopper_sp_supported(model_config):
++      get_flags().sp.enabled = True
++      _sp_state.nccl_collectives = True
++      _sp_state.min_tokens = HOPPER_SP_MIN_TOKENS
+ 
+ def layernorm_sp_enabled() -> bool:
+     return get_flags().sp.enabled
+ 
+ 
+-def runs_sp(forward_mode) -> bool:
++def sp_nccl_collectives():
++    return _sp_state.nccl_collectives
++
++
++def runs_sp(forward_mode, num_tokens=None):
+     """Whether this forward runs SP: an enabled model, prefill only.
+ 
+     Code outside the CUDA-graph-captured region must use this and not
+@@ -81,8 +110,19 @@ def runs_sp(forward_mode) -> bool:
+     re-execute on graph replay, so the flag is stale there.
+     """
+     from sglang.srt.model_executor.forward_batch_info import ForwardMode
++    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
++        is_in_breakable_cuda_graph,
++    )
+ 
+-    return layernorm_sp_enabled() and forward_mode == ForwardMode.EXTEND
++    # Breakable CUDA graph replay runs EXTEND-captured SP graphs for MIXED batches too.
++    effective_mode = (
++        ForwardMode.EXTEND
++        if forward_mode == ForwardMode.MIXED and is_in_breakable_cuda_graph()
++        else forward_mode
++    )
++    if not (layernorm_sp_enabled() and effective_mode == ForwardMode.EXTEND):
++        return False
++    return num_tokens is None or num_tokens >= _sp_state.min_tokens
+ 
+ 
+ class _SPForwardState:
+@@ -95,12 +135,25 @@ class _SPForwardState:
+ 
+     num_tokens: int = 0
+ 
++    nccl_collectives = False
++    min_tokens = 0
++    early_rows = None
++    early_src = None
++    early_storage = None
++    early_handle = None
++    early_stream = None
++    early_help = None
++    early_count = 0
++    routing_storage = None
++    routing_handle = None
++    qkv_alt = False
+ 
+ _sp_state = _SPForwardState()
+ 
+ 
+ def set_sp_num_tokens(num_tokens: int) -> None:
+     _sp_state.num_tokens = num_tokens
++    _sp_state.qkv_alt = False
+ 
+ 
+ def sp_num_tokens() -> int:
+@@ -128,6 +181,70 @@ def sp_entry_scatter(hidden_states: torch.Tensor) -> torch.Tensor:
+     return hidden_states.tensor_split(tp_size)[tp_group.rank_in_group].contiguous()
+ 
+ 
++def sp_embed_scatter(embed, input_ids):
++    tg = get_parallel().tp_group
++    wo = tg.world_size
++    set_sp_num_tokens(input_ids.shape[0])
++    pe = getattr(embed, "_sp_peer_embedding", None)
++    if (
++        pe is not None
++        and pe.weight.data_ptr() == embed.weight.data_ptr()
++        and embed._use_triton_embedding(input_ids)
++    ):
++        return pe(input_ids)
++    fu = embed._embed_local_shard(input_ids)
++    pa = ceil_align(fu.shape[0], wo)
++    if pa != fu.shape[0]:
++        fu = torch.nn.functional.pad(fu, (0, 0, 0, pa - fu.shape[0]))
++    ou = fu.new_empty((pa // wo, fu.shape[1]))
++    tg.reduce_scatter_tensor(ou, fu)
++    return ou
++
++
++def sp_local_rows(rows, shard):
++    return (rows - get_parallel().tp_group.rank_in_group * shard).clamp(0, shard - 1)
++
++
++def sp_gather_rows(x, rows):
++    tp, sh, n = get_parallel().tp_group, x.shape[0], rows.shape[0]
++    g = x.new_empty((tp.world_size * n, x.shape[1]))
++    tp.all_gather_into_tensor(g, x[sp_local_rows(rows, sh)])
++    return g.view(tp.world_size, n, -1)[rows // sh, torch.arange(n, device=rows.device)]
++
++
++def sp_kv_proj(linear, x, q_size, kv_size):
++    lo, hi, w = q_size, q_size + 2 * kv_size, linear.weight
++    if x.shape[1] != w.shape[1] or not _bf16_unquantized(linear):
++        return None
++    if not get_forward().sp_active or get_parallel().tp_size < 2:
++        return _mm_fp32_split(x, w[lo:hi].t())
++    if not sp_copy_engine_gather_eligible(linear):
++        return None
++    tp, sh = get_parallel().tp_group, x.shape[0]
++    wo = tp.world_size
++    if getattr(linear, "_sp_kv_all", None) is None:
++        linear._sp_kv_all = w.new_empty((wo * (hi - lo), w.shape[1]))
++        tp.all_gather_into_tensor(linear._sp_kv_all, w[lo:hi].contiguous())
++    kv = _mm_fp32_split(x, linear._sp_kv_all.t()).view(sh, wo, hi - lo).transpose(0, 1).contiguous()
++    re = torch.empty_like(kv)
++    torch.distributed.all_to_all_single(re, kv, group=tp.device_group)
++    return re.view(wo * sh, -1)[: sp_num_tokens()]
++
++
++def sp_rows_qkv(linear, x, read, q_size, kv_size):
++    n, m = len(read), sp_num_tokens()
++    if 2 * n > m or not sp_copy_engine_gather_eligible(linear):
++        return None
++    kv = sp_kv_proj(linear, x, q_size, kv_size)
++    if kv is None:
++        return None
++    qkv = x.new_empty((m, linear.weight.shape[0]))
++    qkv.index_fill_(
++        0, (read[:, None] - torch.arange(24, device=read.device)).clamp_min(0).view(-1), 0
++    )
++    qkv[read] = _mm_fp32_split(sp_gather_rows(x, read), linear.weight.t())
++    qkv[:, q_size : q_size + 2 * kv_size] = kv
++    return qkv
+ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor:
+     """g: all-gather the per-rank shards back to the full sequence along dim 0,
+     then narrow to ``num_tokens`` (dropping the entry-scatter padding)."""
+@@ -142,6 +259,179 @@ def sp_exit_gather(hidden_states: torch.Tensor, num_tokens: int) -> torch.Tensor
+     tp_group.all_gather_into_tensor(output, hidden_states)
+     return output[:num_tokens]
+ 
++def sp_all_gather(shard):
++    tg = get_parallel().tp_group
++    if shard is _sp_state.early_rows:
++        return shard
++    shard = shard.contiguous()
++    ou = shard.new_empty((shard.shape[0] * tg.world_size, *shard.shape[1:]))
++    tg.all_gather_into_tensor(ou, shard)
++    return ou
++
++
++SP_POOL_LEAD_MIN_ROWS = 4096
++
++
++def _pool_pieces(rows):
++    lead = 768 if rows >= SP_POOL_LEAD_MIN_ROWS else 0
++    n = 5 if lead else min(4, rows // 512 or 1)
++    pcs = [lead] * bool(lead) + [(rows - lead) // n + (i < (rows - lead) % n) for i in range(n)]
++    if lead:
++        pcs[-1:] = pcs[-1] - 256, 256
++    return pcs, max(1, len(pcs) - 2 + bool(lead)) if n > 1 else 0
++
++
++def sp_early_gather(shard, norm, pool, route, produce=None):
++    tg = get_parallel().tp_group
++    wo, ro, me = tg.world_size, shard.shape[0], tg.rank_in_group
++    stt, ca = _sp_state, torch.cuda.is_current_stream_capturing()
++    if produce is not None and (ca or wo < 2 or ro < SP_POOL_LEAD_MIN_ROWS):
++        produce(0, ro)
++        produce = None
++    if ca and stt.early_storage is None:
++        return None
++    if stt.early_storage is None:
++        import torch.distributed._symmetric_memory as symm_mem
++
++        stt.early_storage = symm_mem.empty(
++            (max(ro, _max_shard_rows(wo)) * wo, norm.hidden_size),
++            dtype=shard.dtype,
++            device=shard.device,
++        )
++        stt.early_handle = symm_mem.rendezvous(stt.early_storage, tg.device_group)
++        stt.early_stream, stt.early_help = (
++            torch.cuda.Stream(device=shard.device) for _ in range(2)
++        )
++    sto, ha, st2, he = stt.early_storage, stt.early_handle, stt.early_stream, stt.early_help
++    if ro * wo > sto.shape[0] or not ha.multicast_ptr:
++        if produce is not None:
++            produce(0, ro)
++        return None
++    from sglang.srt.layers.muse_spark_kernels import r6_moe
++
++    ext, na, ma = r6_moe.build(), tg.device_group.group_name, torch.cuda.current_stream()
++    at, srcs, r0 = me * ro * sto[0].nbytes, [], 0
++    fn = norm.hidden_size == 4096 and hasattr(norm, "_get_effective_weight")
++    if fn and ro <= 1280:
++        route()
++        sr, y = r6_moe._route_store, pool(shard).contiguous()
++        w, z = norm._get_effective_weight(), y[:0]
++        if sr is not None and sr.world == wo:
++            ext.norm_mc_store(
++                y,
++                w,
++                norm.eps,
++                ha.multicast_ptr + at,
++                sr.bar_peers,
++                sr.bar_arr,
++                sr.cta_st,
++                sr.rank,
++            )
++        else:
++            ext.norm_mc_store(y, w, norm.eps, ha.multicast_ptr + at, z, z, z, 0)
++            ha.barrier(channel=3)
++        stt.early_rows, stt.early_src = sto[: ro * wo], None
++        return stt.early_rows
++    pi, br = _pool_pieces(ro)
++    pe, coa = wo > 1 and len(pi) > 1 and not ca, ha.signal_pad_size - 4
++    if pe and me:
++        ra = ha.get_remote_tensor(0, sto.shape, sto.dtype)
++        he.wait_stream(ma)
++    if not br and produce is None:
++        route()
++    for i, x in enumerate(shard.split(pi), 1):
++        n = x.shape[0]
++        if produce is not None and i < len(pi):
++            produce(r0, n + pi[-1] * (i == len(pi) - 1))
++        src = norm(y := pool(x).contiguous(), out=sto[r0 : r0 + n] if pe and not me else y)
++        if pe:
++            stt.early_count = co = (stt.early_count + 1) & 0xFFFFFFFF
++        st2.wait_stream(ma)
++        with torch.cuda.stream(st2):
++            if not pe or me:
++                torch.ops.symm_mem.memcpy_to_multicast_(sto, src, at, na)
++            else:
++                for p in range(1, wo):
++                    ext.memop(ha.signal_pad_ptrs[p] + coa, co, False)
++        if pe and me:
++            lo, hi = r0 + (me - 1) * n // (wo - 1), r0 + me * n // (wo - 1)
++            with torch.cuda.stream(he):
++                ext.memop(ha.signal_pad_ptrs[me] + coa, co, True)
++                torch.ops.symm_mem.memcpy_to_multicast_(sto, ra[lo:hi], lo * sto[0].nbytes, na)
++        at += src.nbytes
++        r0 += n
++        srcs.append(src)
++        if i == br:
++            route()
++    if pe:
++        st2.wait_stream(he)
++    with torch.cuda.stream(st2):
++        ha.barrier(channel=3)
++    stt.early_rows, stt.early_src = sto[: ro * wo], srcs
++    return stt.early_rows
++
++
++def sp_early_gather_join():
++    if _sp_state.early_rows is not None:
++        if _sp_state.early_src is not None:
++            torch.cuda.current_stream().wait_stream(_sp_state.early_stream)
++        _sp_state.early_rows = _sp_state.early_src = None
++
++
++def sp_all_gather_routing(topk_weights, topk_ids, ids_only=False):
++    ib = topk_ids.contiguous().view(torch.uint8)
++    if ids_only:
++        sh = ib
++    else:
++        wb = topk_weights.contiguous().view(torch.uint8)
++        sh = torch.cat((wb, ib), dim=1)
++    out = _sp_routing_gather_target(sh)
++    pa = (
++        sp_all_gather(sh)
++        if out is None
++        else torch.ops.symm_mem.multimem_all_gather_out(
++            sh, get_parallel().tp_group.device_group.group_name, out
++        )
++    )
++    if ids_only:
++        out = topk_weights, pa.contiguous().view(topk_ids.dtype).view(-1, topk_ids.shape[1])
++    else:
++        sp = wb.shape[1]
++        out = (
++            pa[:, :sp].contiguous().view(topk_weights.dtype),
++            pa[:, sp:].contiguous().view(topk_ids.dtype),
++        )
++    return out
++
++
++def _sp_routing_gather_target(shard):
++    tg = get_parallel().tp_group
++    wo, stt = tg.world_size, _sp_state
++    if stt.routing_storage is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        import torch.distributed._symmetric_memory as symm_mem
++
++        ro = max(shard.shape[0], _max_shard_rows(wo) + 1)
++        stt.routing_storage = symm_mem.empty(
++            ro * wo * max(shard.shape[1], 64), dtype=torch.uint8, device=shard.device
++        )
++        stt.routing_handle = symm_mem.rendezvous(stt.routing_storage, tg.device_group)
++    nu = shard.numel() * wo
++    if nu > stt.routing_storage.numel() or not stt.routing_handle.multicast_ptr:
++        return None
++    return stt.routing_storage[:nu].view(-1, shard.shape[1])
++
++
++def sp_reduce_scatter(full):
++    tg = get_parallel().tp_group
++    full = full.contiguous()
++    ho = sp_nccl_collectives()
++    ou = full.new_empty(
++        (full.shape[0] // tg.world_size, *full.shape[1:]), dtype=torch.float32 if ho else None
++    )
++    tg.reduce_scatter_tensor(ou, full.float() if ho else full)
++    return ou.to(full.dtype)
+ 
+ def maybe_exit_gather(
+     *,
+@@ -156,10 +446,11 @@ def maybe_exit_gather(
+     and the predicate from ``runs_sp``, so this stays correct on CUDA graph
+     replay, where the writes made inside the captured region do not re-execute.
+     """
+-    if not runs_sp(forward_mode) or input_ids is None:
++    if input_ids is None or not runs_sp(forward_mode, input_ids.shape[0]):
+         return hidden_states, hidden_states_before_norm
+     num_tokens = input_ids.shape[0]
+-    hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
++    if hidden_states.shape[0] != num_tokens:
++      hidden_states = sp_exit_gather(hidden_states, num_tokens=num_tokens)
+     if hidden_states_before_norm is not None:
+         hidden_states_before_norm = sp_exit_gather(
+             hidden_states_before_norm, num_tokens=num_tokens
+@@ -191,6 +482,8 @@ def sp_fused_matmul_eligible(linear) -> bool:
+     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
+     depends only on static layer properties and is identical across TP ranks.
+     """
++    if sp_nccl_collectives():
++      return False
+     if (
+         not (_HAS_TORCH_SYMM_MEM_FUSED or getattr(linear, "_sp_use_cutlass", False))
+         or linear.bias is not None
+@@ -202,18 +495,96 @@ def sp_fused_matmul_eligible(linear) -> bool:
+         return False
+     return linear.weight.dtype in (torch.bfloat16, torch.float16)
+ 
++def _max_shard_rows(tp_size):
++    return -(-get_schedule().chunked_prefill_size // tp_size)
++
++
++SP_COPY_ENGINE_MIN_TOKENS = 2049
++
++
++def sp_qkv_stage(rows, width, device):
++    tp = get_parallel().tp_group
++    if rows * tp.world_size < SP_COPY_ENGINE_MIN_TOKENS:
++        return None
++    if _sp_state.qkv_alt:
++        st, n = _sp_state.early_storage, rows * width
++        if st is not None and n <= st.numel():
++            return st.view(-1)[:n].view(rows, width)
++    pool = _cublas_ag_workspaces.get((tp.device_group, width, torch.bfloat16, device), ())
++    return next((w.storage[:rows] for w in pool if w.capacity >= -(-rows // 64) * 64), None)
++
++
++def _bf16_unquantized(linear):
++    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
++
++    return (
++        linear.bias is None
++        and isinstance(linear.quant_method, UnquantizedLinearMethod)
++        and linear.weight.dtype == torch.bfloat16
++    )
++
++
++def sp_copy_engine_gather_eligible(linear):
++    return (
++        sp_nccl_collectives()
++        and _bf16_unquantized(linear)
++        and linear.weight.shape[0] % 128 == 0
++        and linear.weight.shape[1] % 8 == 0
++    )
++
++
++def sp_dma_matmul(linear, shard, bias, num_tokens):
++    tp = get_parallel().tp_group
++    ro, k = shard.shape
++    n = ro * tp.world_size * k
++    st = _sp_state.early_storage
++    if st is None or n > st.numel() or not _sp_state.early_handle.multicast_ptr:
++        return None
++    g = torch.ops.symm_mem.multimem_all_gather_out(
++        shard.contiguous(), tp.device_group.group_name, st.view(-1)[:n].view(-1, k)
++    )[:num_tokens]
++    return linear.quant_method.apply(linear, g, bias)
+ 
+ def column_parallel_g_matmul(
+     linear, input_parallel: torch.Tensor, bias
+ ) -> torch.Tensor:
+     """Megatron SP g for a ColumnParallelLinear participant (qkv / gate_up).
+ 
+-    The input is this rank's sequence shard ``[M_pad/tp, K]``; all-gather it back
++    The input is this rank's sequence shard [M_pad/tp, K]; all-gather it back
+     to the full sequence, matmul, and narrow to the real token count (recorded at
+     the entry scatter). Eligible Muse Spark layers use one CUTLASS GEMM with
+     tile-gated all-gather; other models retain their existing implementation.
+     """
+     num_tokens = sp_num_tokens()
++    tp = get_parallel().tp_group
++    if input_parallel.shape[
++        0
++    ] * tp.world_size >= SP_COPY_ENGINE_MIN_TOKENS and sp_copy_engine_gather_eligible(linear):
++        x = input_parallel.contiguous()
++        rows, k = x.shape
++        st = _sp_state.early_storage
++        pool = _cublas_ag_workspaces.get((tp.device_group, k, x.dtype, x.device), ())
++        use_alt = (
++            st is not None
++            and rows * k <= st.numel()
++            and (
++                x.data_ptr() == st.data_ptr()
++                or (
++                    _sp_state.qkv_alt
++                    and not any(x.data_ptr() == w.storage.data_ptr() for w in pool)
++                )
++            )
++        )
++        _sp_state.qkv_alt = not use_alt
++        alt = (st.view(-1)[: rows * k].view(rows, k), _sp_state.early_handle) if use_alt else None
++        return all_gather_matmul_cublas(
++            x, linear.weight, tp.device_group, capacity_rows=_max_shard_rows(tp.world_size), alt=alt
++        )[:num_tokens]
++    if (
++        sp_copy_engine_gather_eligible(linear)
++        and (out := sp_dma_matmul(linear, input_parallel, bias, num_tokens)) is not None
++    ):
++        return out
+     if sp_fused_matmul_eligible(linear):
+         if getattr(linear, "_sp_use_cutlass", False):
+             from sglang.kernels.ops.communication.sp_collective_gemm import (
+@@ -240,6 +611,50 @@ def column_parallel_g_matmul(
+     gathered = sp_exit_gather(input_parallel, num_tokens=num_tokens)
+     return linear.quant_method.apply(linear, gathered, bias)
+ 
++SP_WEIGHT_GATHER_MIN_ROWS = 128
++
++
++def prepare_route_store():
++    from sglang.srt.layers.muse_spark_kernels import r6_moe
++
++    tg = get_parallel().tp_group
++    mr = _max_shard_rows(tg.world_size)
++    if r6_moe.ROUTE_STORE_MIN_ROWS <= mr <= 0xFFFF // r6_moe.TOPK:
++        r6_moe._route_store = r6_moe.RouteStore(tg.device_group, mr)
++
++
++def prepare_row_parallel_weight_gather(linears):
++    if hasattr(linears[0], "_sp_weight_gather"):
++        return
++    tg = get_parallel().tp_group
++    stt = RowParallelWeightGather(
++        [linear.weight for linear in linears], tg.device_group, _max_shard_rows(tg.world_size)
++    )
++    for la, linear in enumerate(linears):
++        linear._sp_weight_gather = (stt, la)
++
++
++def sp_row_store_target(linear, num_rows):
++    wg = getattr(linear, "_sp_weight_gather", None)
++    if wg is None or torch.cuda.is_current_stream_capturing():
++        return None
++    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
++        is_in_breakable_cuda_graph,
++    )
++
++    bcg = is_in_breakable_cuda_graph()
++    if bcg:
++        if get_flags().dp.capturing_prefill_graph or not (
++            layernorm_sp_enabled() and num_rows >= _sp_state.min_tokens
++        ):
++            return None
++    elif not get_forward().sp_active:
++        return None
++    stt = wg[0]
++    ro = -(-num_rows // stt.world)
++    if (bcg and num_rows % stt.world) or not SP_WEIGHT_GATHER_MIN_ROWS <= ro <= stt.max_rows:
++        return None
++    return stt
+ 
+ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor:
+     """Megatron SP g-bar for a RowParallelLinear participant (o_proj / down).
+@@ -254,6 +669,17 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
+     x = input_.contiguous()
+     num_tokens = x.shape[0]
+     padded = ceil_align(num_tokens, tp_size)
++    weight_gather = getattr(linear, "_sp_weight_gather", None)
++    if (
++        weight_gather is not None
++        and bias is None
++        and SP_WEIGHT_GATHER_MIN_ROWS <= padded // tp_size <= weight_gather[0].max_rows
++        and (
++            not torch.cuda.is_current_stream_capturing()
++            or weight_gather[0]._bcg_armed[weight_gather[1] & 1]
++        )
++    ):
++        return matmul_reduce_scatter_weight_gather(x, *weight_gather, padded)
+     if padded != num_tokens:
+         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+     if sp_fused_matmul_eligible(linear):
+@@ -279,7 +705,4 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
+             scatter_dim=0,
+             group_name=group_name,
+         )
+-    full = linear.quant_method.apply(linear, x, bias)
+-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
+-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
+-    return output
++    return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias))
+diff --git a/python/sglang/srt/layers/muse_spark/muse_spark_layers.py b/python/sglang/srt/layers/muse_spark/muse_spark_layers.py
+index 7b72a09803..26bd1a1afc 100644
+--- a/python/sglang/srt/layers/muse_spark/muse_spark_layers.py
++++ b/python/sglang/srt/layers/muse_spark/muse_spark_layers.py
+@@ -12,6 +12,7 @@ from torch import nn
+ 
+ from sglang.srt.distributed import divide
+ from sglang.srt.distributed.utils import get_group_rank_size
++from sglang.srt.environ import envs
+ from sglang.srt.layers.linear import (
+     ColumnParallelLinear,
+     LinearParallelGroup,
+@@ -20,6 +21,20 @@ from sglang.srt.layers.linear import (
+ from sglang.srt.utils import is_cpu
+ 
+ _is_cpu = is_cpu()
++_USE_JIT_RMSNORM = envs.SGLANG_MUSE_JIT_RMSNORM.get()
++_JIT_RMSNORM_OPS = None
++
++
++def _get_jit_rmsnorm_ops():
++    global _JIT_RMSNORM_OPS
++    if _JIT_RMSNORM_OPS is None:
++        from sglang.kernels.ops.layernorm.norm import (
++            _is_supported_rmsnorm_hidden_size,
++            rmsnorm,
++        )
++
++        _JIT_RMSNORM_OPS = (rmsnorm, _is_supported_rmsnorm_hidden_size)
++    return _JIT_RMSNORM_OPS
+ 
+ 
+ class GainCenterType(enum.Enum):
+@@ -114,9 +129,31 @@ class MuseSpark1xRMSNorm(nn.Module):
+                 else torch.ops.sgl_kernel.rmsnorm_cpu(x_2d, weight, self.eps)
+             )
+             return output.reshape(x.shape)
++        if _use_jit_rmsnorm(x, weight):
++            # One latency-bound launch at decode sizes (~1.1 vs ~4.2 us); same FP32 math.
++            rmsnorm, _ = _get_jit_rmsnorm_ops()
++            x_2d = x.reshape(-1, self.hidden_size)
++            output = torch.empty_like(x_2d)
++            rmsnorm(x_2d, weight, output, self.eps)
++            return output.reshape(x.shape)
+         return F.rms_norm(x, (self.hidden_size,), weight, self.eps).to(dtype)
+ 
+ 
++def _use_jit_rmsnorm(x: torch.Tensor, weight: Optional[torch.Tensor]) -> bool:
++    if (
++        _is_cpu
++        or not _USE_JIT_RMSNORM
++        or not x.is_cuda
++        or weight is None
++        or x.dtype != torch.bfloat16
++        or weight.dtype != x.dtype
++        or not (x.is_contiguous() and weight.is_contiguous())
++    ):
++        return False
++    _, is_supported = _get_jit_rmsnorm_ops()
++    return is_supported(x.shape[-1])
++
++
+ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         if x.numel() == 0:

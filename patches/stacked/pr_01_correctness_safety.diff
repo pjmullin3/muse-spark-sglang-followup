@@ -1,0 +1,826 @@
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index 06f3f1640f..647ceb174e 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -3185,6 +3185,13 @@ class SchedulerDisaggregationDecodeMixin:
+                 continue
+             self.process_decode_queue()
+ 
++            # overlap + spec + grammar is unsupported (would desync DP ranks).
++            process_last_batch_early = self.should_process_last_batch_early(
++                self.last_batch
++            )
++            if process_last_batch_early:
++                pop_and_process()
++
+             # Get the next batch to run
+             plan = self.get_next_disagg_decode_batch_to_run(
+                 running_batch=self.running_batch
+@@ -3195,16 +3202,10 @@ class SchedulerDisaggregationDecodeMixin:
+                 batch, chunked_req=self.chunked_req
+             )
+             self.cur_batch_for_debug = batch
+-            # overlap + spec + grammar is unsupported (would desync DP ranks).
+-            disable_overlap_for_batch = self.is_disable_overlap_for_batch(
+-                batch, last_batch=self.last_batch
+-            )
+-
+-            if disable_overlap_for_batch and self.last_batch:
+-                pop_and_process()
+ 
+             # Launch the current batch
+             if batch:
++                batch.prev_result_drained = process_last_batch_early
+                 batch_result = self.run_batch(batch)
+                 self._apply_war_barrier()
+                 self.result_queue.append((batch.copy(), batch_result))
+@@ -3214,7 +3215,7 @@ class SchedulerDisaggregationDecodeMixin:
+ 
+             # Process the last batch
+             if self.last_batch:
+-                if not disable_overlap_for_batch:
++                if not process_last_batch_early:
+                     pop_and_process()
+             elif batch is None:
+                 self.on_idle()
+diff --git a/python/sglang/srt/entrypoints/api_contract.py b/python/sglang/srt/entrypoints/api_contract.py
+index 5ea4fbf65f..9ed8bc920a 100644
+--- a/python/sglang/srt/entrypoints/api_contract.py
++++ b/python/sglang/srt/entrypoints/api_contract.py
+@@ -9,8 +9,39 @@ from typing import Any, Optional
+ from sglang.api.v1.api_types import GenerateRequest, JsonContractError
+ 
+ 
+-def generate_contract_error(body: Any) -> Optional[str]:
++_I64_MIN = -(1 << 63)
++_I64_MAX = (1 << 63) - 1
++
++
++def generate_contract_error(
++    body: Any, vocab_size: Optional[int] = None
++) -> Optional[str]:
+     """The contract violation in a parsed `/generate` JSON body, or None."""
++    ids = body.get("input_ids") if isinstance(body, dict) else None
++    if isinstance(ids, list) and ids:
++        if set(map(type, ids)) <= {int}:
++            lo, hi = min(ids), max(ids)
++            if vocab_size is not None and (lo < 0 or hi >= vocab_size):
++                return f"input_ids contains token id out of range [0, {vocab_size})"
++            if _I64_MIN <= lo and hi <= _I64_MAX:
++                body = {**body, "input_ids": []}
++        elif all(
++            isinstance(row, list) and set(map(type, row)) <= {int} for row in ids
++        ):
++            all_in_i64 = True
++            for row in ids:
++                if not row:
++                    continue
++                lo, hi = min(row), max(row)
++                if vocab_size is not None and (lo < 0 or hi >= vocab_size):
++                    return (
++                        f"input_ids contains token id out of range [0, {vocab_size})"
++                    )
++                if not (_I64_MIN <= lo and hi <= _I64_MAX):
++                    all_in_i64 = False
++                    break
++            if all_in_i64:
++                body = {**body, "input_ids": [[]]}
+     try:
+         GenerateRequest.from_json_value(body)
+     except JsonContractError as e:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 10eee809c1..06803c374c 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -170,6 +170,9 @@ class _DeprecatedEnvFallback:
+         super().__init__(default, secret=secret)
+         self.deprecated_name = deprecated_name
+ 
++    def is_set(self) -> bool:
++        return super().is_set() or os.getenv(self.deprecated_name) is not None
++
+     def get(self) -> Any:
+         if os.getenv(self.name) is None:
+             fallback = os.getenv(self.deprecated_name)
+@@ -686,11 +689,17 @@ class Envs:
+     SGLANG_REQ_RUNNING_TIMEOUT = EnvFloat(-1)  # in seconds
+     # Non-streaming requests flush intermediate outputs every N decoded tokens.
+     SGLANG_FORCE_STREAM_INTERVAL = EnvInt(50)
++    SGLANG_SCHEDULER_SHM_RING_SYNC = EnvBool(False)
++    SGLANG_TOKENIZER_POLL_WHILE_SERVING = EnvBool(False)
++    SGLANG_SHORT_PREFILL_HOLD = EnvBool(False)
+ 
+     # ===================================================================
+     # Overlap scheduler and pipeline parallelism
+     # ===================================================================
+-    SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP = EnvBool(False)
++    # Process a prefill step's result before scheduling the next step, for TTFT.
++    SGLANG_DISABLE_OVERLAP_AFTER_PREFILL = EnvBoolWithAlias(
++        False, deprecated_name="SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP"
++    )
+     # Force delay_sample_func for all overlap decode (not just grammar mode),
+     # allowing CPU result processing to overlap with subsequent forward computation
+     # and reducing the impact of sampling overhead on the critical path.
+@@ -726,6 +735,14 @@ class Envs:
+     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
+     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
+     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
++    # Optional Harvest-01 retention of first-chunk SWA + draft KV slots (0 = true
++    # FOOW on every chunk to prevent 28x SWA bloat on <chunked_prefill_size prompts).
++    SGLANG_SWA_RETAIN_FIRST_CHUNK = EnvBool(False)
++    # Allow U2A_REACH draft KV pruning under HiCache (0 = always write full draft KV
++    # when HiCache is enabled so Rust swa.rs never persists unwritten draft pages to L2).
++    SGLANG_DFLASH_U2A_REACH_WITH_HICACHE = EnvBool(False)
++    SGLANG_ENABLE_SERVING_EXPANDABLE_SEGMENTS = EnvBool(False)
++    SGLANG_ENABLE_CHAT_INCREMENTAL_ENCODE = EnvBool(False)
+     # Decode batches between SWA out-of-window evictions.
+     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
+     # The tree-core registry falls back to Python for:
+@@ -820,11 +837,19 @@ class Envs:
+     # HiCache host<->device transfers use the TMA staging kernel when the GPU
+     # (sm_90+), row size and page size allow; set to 0 to force the register kernel.
+     SGLANG_HICACHE_TMA_TRANSFER = EnvBool(True)
++    # Overlap HiCache staged write-back GPU page relayout (relayout_stream) with
++    # coalesced PCIe D2H DMA (device_to_host_stream), including ping-pong chunking.
++    SGLANG_HICACHE_DUAL_WB = EnvBool(True)
++    # Shared GPU staging buffer size (MiB) for Copy-Engine coalesced staged H2D load-back.
++    SGLANG_HICACHE_H2D_STAGING_MB = EnvInt(64)
+     # Base token count for each MLA/DSA dedup broadcast chunk.
+     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
+     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
+     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
+     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
++    # Proactively back up cold write_back leaves asynchronously in check_hicache_events
++    # when free+backed device headroom drops below watermark, keeping D2H off forward_stream.
++    SGLANG_HICACHE_PROACTIVE_WB = EnvBool(True)
+     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
+     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
+     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
+@@ -849,6 +874,12 @@ class Envs:
+     SGLANG_HUGEPAGE_SIZE = EnvStr("")
+     # >0: prefault host pools with a private THP mapping using this many threads; 0 disables.
+     SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
++    # Enable 2 MiB-aligned MADV_HUGEPAGE anonymous private mappings for HiCache host pools.
++    SGLANG_HICACHE_HOST_THP = EnvBool(True)
++    # Bind HiCache host pool pages to the local GPU's NUMA node via mbind() before prefault.
++    SGLANG_HICACHE_HOST_NUMA_BIND = EnvBool(True)
++    # True uses strict MPOL_BIND (fails ENOMEM if local node full); False uses MPOL_PREFERRED.
++    SGLANG_HICACHE_HOST_NUMA_STRICT = EnvBool(False)
+     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
+     SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE = EnvFloat(None)
+ 
+@@ -1494,6 +1525,12 @@ class Envs:
+     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
+ 
+     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
++    # Analytical FA3 extend split-KV planner + sm_margin + 32 MiB dense TMA KV gather
++    # + _swa_loc_once / tiled fused QK-norm-RoPE-KV-store (0 = stock FA3 path).
++    SGLANG_MUSE_FA3_SPLIT_PLAN = EnvBool(True)
++    # SM90 attention micro-opts: zero-SMEM / low-reg / 1-split verify merge_k,
++    # backoff in cpm2_wait_ge, and wave-balanced extend_attention lastq split-KV.
++    SGLANG_MUSE_ATTN_MICROOPT = EnvBool(True)
+     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
+     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
+     # auto-select by priority. "torch" flips all fused ops to their pure-torch
+@@ -1501,6 +1538,9 @@ class Envs:
+     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
+     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
+     SGLANG_MOE_PADDING = EnvBool(False)
++    # Extend r6_verify MAX_TOKENS 1280 -> 2048 via global-scatter moe_main<false, true>
++    # (1.35x-1.50x faster than r6_moe at T=1281..2048) + zero-spill r6_moe route_k.
++    SGLANG_MUSE_R6_VERIFY_MICROOPT = EnvBool(True)
+ 
+     # ===================================================================
+     # Logits and log-probability processing
+@@ -1567,6 +1607,13 @@ class Envs:
+     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
+     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
++    # Online empirical hit-rate calibrated 8-node best-first DFlash tree (greedy-exact only;
++    # 0 = revert to static TREE_T=1.5 uncalibrated LatticeTree).
++    SGLANG_MUSE_BESTFIRST_TREE = EnvBool(True)
++    # Lightweight (~22 MiB) KV-slot-indexed non-greedy prompt lookup with SHARD_TOPP-safe
++    # one-hot rewriting and HiCache host-load recovery.
++    SGLANG_MUSE_SLOT_PROMPT_LOOKUP = EnvBool(False)
++    SGLANG_MUSE_SLOT_PROMPT_LOOKUP_MIN_MATCH = EnvInt(16)
+     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
+     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
+     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
+@@ -1591,6 +1638,14 @@ class Envs:
+     # debugging). Correctness is unaffected; this only changes performance.
+     SGLANG_ENABLE_SPLITKV_VERIFY = EnvBool(True)
+     SGLANG_NGRAM_FORCE_GREEDY_VERIFY = EnvBool(False)
++    # Skip redundant input_ids/positions copy on pre-planned DFlash target verify replay.
++    SGLANG_OPT_DFLASH_SKIP_PREFILLED_INPUTS = EnvBool(True)
++    # Use 16x-fewer-FLOP on-path Triton selector walk on non-greedy batches (preserves greedy LatticeTree).
++    SGLANG_MUSE_DFLASH_ONPATH_SELECTOR = EnvBool(False)
++    # Use JIT rmsnorm kernel in MuseSpark1xRMSNorm for contiguous BF16 CUDA inputs.
++    SGLANG_MUSE_JIT_RMSNORM = EnvBool(True)
++    # Pre-warm FusedKVMaterializeHelper cuBLAS regimes at startup to avoid mid-serving stalls.
++    SGLANG_MUSE_DFLASH_PREWARM_KV_MAT = EnvBool(True)
+ 
+     # ===================================================================
+     # Multimodal processing
+@@ -1640,8 +1695,65 @@ class Envs:
+     # CUDA graphs and execution buffers
+     # ===================================================================
+     SGLANG_USE_BREAKABLE_CUDA_GRAPH = EnvBool(False)
++    # SP prefill workspace reserve (GiB per 32768 chunked_prefill_size tokens)
++    # for Muse Spark when post-capture KV sizing is inactive.
++    SGLANG_MUSE_SP_RESERVE_GB_PER_32K = EnvFloat(2.0)
++    # Optional EPLB replica slot counts for Muse Spark (defaults match G1_N4: 4/4).
++    # Lowering to 2/2 frees +3.45 GiB/GPU (+27.6 GiB/node) for high-batch sweeps.
++    SGLANG_MUSE_NVFP4_REPLICAS = EnvInt(4)
++    SGLANG_MUSE_BF16_REPLICAS = EnvInt(4)
++    # Exact two-stage sharded threshold top-p + sparse speculative verification.
++    # Set to 0 to fall back to stock full-vocab gather + FlashInfer renorm for A/B.
++    SGLANG_MUSE_SHARD_TOPP = EnvBool(True)
++    # 1-pass certified top-16 SHARD_TOPP v2 with dedicated private symm_mem collectives,
++    # 4-pass zero-sync top-k/top-p radix + O(16) sparse-Q fallback, zero per-call allocs.
++    SGLANG_MUSE_SHARD_TOPP_FAST = EnvBool(True)
++    # Use private ping-pong NVSwitch symm_mem buffers in SHARD_TOPP v2 (never shares
++    # layernorm_sp.early_storage). Default 0 uses rock-solid NCCL all_gather_into_tensor.
++    SGLANG_MUSE_SHARD_TOPP_SYMM_MEM = EnvBool(False)
++    # Measured H200 crossover: SHARD_TOPP v2 wins for M>=48 (B>=6),
++    # while small M<48 is faster via direct gather. Set 0 to force always-on.
++    SGLANG_MUSE_SHARD_TOPP_MIN_ROWS = EnvInt(48)
++    # Deterministic prefix-only prompt lookup for non-greedy requests (q = delta_{x_hist}).
++    # Off by default so non-greedy prompt lookup stays lazy unless opted in for A/B.
++    SGLANG_MUSE_NONGREEDY_LOOKUP = EnvBool(False)
++    # Lossless online TV-gradient draft proposal calibration + target (top_k, top_p)
++    # alignment for non-greedy DFlash2 CandidateSelector (default 0 for clean 1-env A/B).
++    SGLANG_MUSE_STOCHASTIC_PROPOSAL_CALIB = EnvBool(False)
++    # Copy-Engine coalesced staged H2D load-back (0 = fall back to per-layer H2D for A/B).
++    SGLANG_HICACHE_STAGED_H2D = EnvBool(True)
++    # Fused pre_expert_proj all-gather + pre_expert_norm RMSNorm (0 = unfused gemm_ag + norm).
++    SGLANG_MUSE_FUSED_AG_PRE_NORM = EnvBool(True)
++    # Paired SM90 WGMMA pre_expert_proj + router_split2 with direct multicast push
++    # and critical-path router stream-swap (0 = v3_harvest unfused path).
++    SGLANG_MUSE_PAIRED_DECODE_GEMM = EnvBool(True)
++    # Extend paired decode_gemm_sm90 via M-tiling to M<=1024 with 128-CTA power-of-2
++    # split-K, TMA L2 hints, 16B relaxed.sys multimem push, and skip_y (0 = M<=256 base).
++    SGLANG_MUSE_DECODE_GEMM_EXTEND = EnvBool(True)
++    # Route single-GEMM BF16 projections in unquant._stream_gemm through H200-calibrated
++    # decode_gemm_sm90 crossovers (qkv_proj/o_proj/post_expert/pre_expert/draft; 0 = off).
++    SGLANG_MUSE_DECODE_GEMM_SINGLE = EnvBool(False)
++    # Token-local sliding-window SP attention on Hopper (0 = standard SP activation-collective path).
++    SGLANG_MUSE_TOKEN_LOCAL_SWA_SP = EnvBool(True)
++    # Minimum total SP prefill tokens to engage token-local SWA SP attention (weight-prefetch crossover).
++    SGLANG_MUSE_TOKEN_LOCAL_SWA_SP_MIN_TOKENS = EnvInt(4096)
++    # Max extend tokens that attach verify riders when token-local SWA SP is active
++    # (0 = unlimited; capping at 16384 unlocks 100% token-local SWA SP on 57K cold chunks).
++    SGLANG_MUSE_RIDER_MAX_EXTEND_TOKENS = EnvInt(16384)
+     # Guards CUDA graph executable dedup via cudaGraphExecUpdate.
+     SGLANG_ENABLE_CUDA_GRAPH_DEDUP = EnvBool(False)
++    # Fine prefill & dense speculative decode CUDA graph buckets (lowers padding waste).
++    SGLANG_ENABLE_FINE_CUDA_GRAPH_BUCKETS = EnvBool(False)
++    # Defer Python GC during breakable CUDA graph replay sessions to prevent mid-step stalls.
++    SGLANG_OPT_MUSE_PREFILL_GC_DEFER = EnvBool(True)
++    # Opt-in NVLink SHARP multicast default (NCCL_NVLS_ENABLE=1) on Muse Spark.
++    SGLANG_MUSE_ENABLE_NCCL_NVLS = EnvBool(False)
++    # Reuse a single scratch buffer for >=4096-row DFlash FULL aux hidden-state captures.
++    SGLANG_MUSE_REUSE_FULL_CAPTURE_BUF = EnvBool(True)
++    # Max scratch size (MiB) for FA3 dense TMA KV gather on SM90 prefill (default 128 MiB).
++    SGLANG_FA3_DENSE_KV_MAX_MB = EnvInt(128)
++    # Reuse FA3 scheduler_metadata across SWA target-verify layers.
++    SGLANG_MUSE_FA3_SHARED_SWA_PLAN = EnvBool(True)
+     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
+     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
+     # one dense integer dtype pair with a single foreach launch.
+@@ -1676,6 +1788,10 @@ class Envs:
+     # Shorter prompts use the single-call encode; below this the gain is eaten
+     # by rayon dispatch and the id merge.
+     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
++    # Per-tokenizer LRU segment cache budget in tokens (0 disables segment caching).
++    SGLANG_PROMPT_SEGMENT_CACHE_TOKENS = EnvInt(1 << 22)
++    # Pack int64 token-id arrays as int32 across TP request broadcast when values fit.
++    SGLANG_SHM_WIRE_INT32_IDS = EnvBool(True)
+     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
+     SGLANG_DEFAULT_THINKING = EnvBool(False)
+ 
+diff --git a/python/sglang/srt/layers/attention/graph_variants.py b/python/sglang/srt/layers/attention/graph_variants.py
+index a06ff32b13..8e305470c6 100644
+--- a/python/sglang/srt/layers/attention/graph_variants.py
++++ b/python/sglang/srt/layers/attention/graph_variants.py
+@@ -165,3 +165,55 @@ def create_dsv41_candidate_graph_variants(
+         # The verify backend adds this width to committed CPU lengths.
+         verify_extra_tokens=captured_req_width if dspark_target_verify else 0,
+     )
++DFLASH_COPY_ENTRIES = "copy_entries"
++DFLASH_BLOCKS = "blocks"
++
++
++@dataclass(frozen=True)
++class DFlashCopyGraphVariants:
++    capture_bs: tuple[int, ...]
++    plain_max_bs: int = 0
++    capture_labels: ClassVar[tuple[str, ...]] = (DFLASH_COPY_ENTRIES, DFLASH_BLOCKS)
++
++    @property
++    def copy_sizes(self) -> tuple[int, ...]:
++        return tuple(
++            bs
++            for bs in self.capture_bs
++            if bs >= 2
++            and (bs <= 36 or bs % 8 == 0 or (self.plain_max_bs and bs > self.plain_max_bs))
++        )
++
++    def select(self, forward_batch: ForwardBatch) -> str:
++        if getattr(forward_batch.spec_info, "copy_entries", False):
++            return DFLASH_COPY_ENTRIES
++        return DFLASH_BLOCKS
++
++    def labels_for(self, bs: int) -> tuple[str, ...]:
++        if self.plain_max_bs and bs > self.plain_max_bs:
++            return (DFLASH_COPY_ENTRIES,)
++        return (
++            self.capture_labels
++            if bs >= 2 and (bs <= 36 or bs % 8 == 0)
++            else (DFLASH_BLOCKS,)
++        )
++
++
++def create_dflash_copy_graph_variants(
++    model_runner, capture_forward_mode, capture_bs
++) -> Optional[DFlashCopyGraphVariants]:
++    from sglang.srt.model_executor.forward_batch_info import ForwardMode
++    from sglang.srt.speculative import dflash_prompt_lookup as pl
++
++    if (
++        capture_forward_mode == ForwardMode.TARGET_VERIFY
++        and not model_runner.is_draft_worker
++        and model_runner.spec_algorithm.is_dflash()
++    ):
++        pm = max(capture_bs, default=0)
++        cap = pl.max_verify_entries_for(pm)
++        if model_runner.spec_algorithm.is_dflash() and 0 < pm < cap:
++            step = 4 if pm <= 32 else 8
++            capture_bs.extend(range((pm // step + 1) * step, cap, step))
++            capture_bs.append(cap)
++        return DFlashCopyGraphVariants(tuple(capture_bs), pm)
+diff --git a/python/sglang/srt/managers/scheduler_components/request_receiver.py b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+index cb2b76cb6c..4b45091e34 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++from array import array
+ from dataclasses import dataclass
+ from http import HTTPStatus
+ from typing import (
+@@ -12,6 +13,7 @@ from typing import (
+     Union,
+ )
+ 
++import numpy as np
+ import torch
+ import zmq
+ from torch.distributed import ReduceOp, all_reduce, barrier
+@@ -56,6 +58,44 @@ if TYPE_CHECKING:
+ logger = logging.getLogger(__name__)
+ 
+ 
++class _WireInt32List:
++    """Compact wire wrapper carrying a Python list[int] as int32 bytes across TP broadcast."""
++
++    __slots__ = ("data",)
++
++    def __init__(self, data: array) -> None:
++        self.data = data
++
++    def __reduce__(self):
++        return (_WireInt32List, (self.data,))
++
++
++def _ids_for_wire(reqs: Optional[List], code: str) -> None:
++    """Pack token ids as int32 across TP broadcast when values fit; restore afterwards."""
++    if not envs.SGLANG_SHM_WIRE_INT32_IDS.get():
++        return
++    for req in reqs or ():
++        for sub in getattr(req, "batch", None) or (req,):
++            ids = getattr(sub, "input_ids", None)
++            if code == "i":
++                if isinstance(ids, array) and ids and ids.typecode == "q":
++                    arr = np.frombuffer(ids, dtype=np.int64)
++                    if 0 <= arr.min() and arr.max() < (1 << 31):
++                        sub.input_ids = array("i", arr.astype(np.int32).tobytes())
++                elif isinstance(ids, list) and len(ids) >= 1024:
++                    arr = np.asarray(ids, dtype=np.int64)
++                    if 0 <= arr.min() and arr.max() < (1 << 31):
++                        sub.input_ids = _WireInt32List(
++                            array("i", arr.astype(np.int32).tobytes())
++                        )
++            else:
++                if isinstance(ids, array) and ids and ids.typecode == "i":
++                    arr = np.frombuffer(ids, dtype=np.int32)
++                    sub.input_ids = array("q", arr.astype(np.int64).tobytes())
++                elif isinstance(ids, _WireInt32List):
++                    sub.input_ids = ids.data.tolist()
++
++
+ @dataclass(kw_only=True, slots=True, frozen=True)
+ class SchedulerRequestReceiver:
+     recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
+@@ -203,12 +243,22 @@ class SchedulerRequestReceiver:
+                 recv_reqs = [*recv_reqs, *local_reqs]
+             if get_parallel().tp_size != 1:
+                 tp_group = get_parallel().tp_group
+-                recv_reqs = broadcast_pyobj(
+-                    recv_reqs,
+-                    tp_group.rank,
+-                    tp_group.cpu_group,
+-                    src=tp_group.ranks[0],
+-                )
++                _ids_for_wire(recv_reqs, "i")
++                mq = tp_group.mq_broadcaster
++                if (
++                    envs.SGLANG_SCHEDULER_SHM_RING_SYNC.get()
++                    and mq is not None
++                    and mq.handle.remote_subscribe_port is None
++                ):
++                    recv_reqs = tp_group.broadcast_object(recv_reqs)
++                else:
++                    recv_reqs = broadcast_pyobj(
++                        recv_reqs,
++                        tp_group.rank,
++                        tp_group.cpu_group,
++                        src=tp_group.ranks[0],
++                    )
++                _ids_for_wire(recv_reqs, "q")
+         return recv_reqs
+ 
+     def unwrap_pickle_wrapper(self, recv_reqs: Optional[List]) -> None:
+diff --git a/python/sglang/srt/managers/tp_worker.py b/python/sglang/srt/managers/tp_worker.py
+index 5058c3f24d..2244e921d2 100644
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -659,6 +659,8 @@ class TpModelWorker(BaseTpWorker):
+             if folded is not None:
+                 apply_folded_extend(folded, forward_batch)
+         else:
++            # Reset consumer index on decode/verify so stale extend H2D indices do not leak.
++            self.set_hicache_consumer(-1)
+             # FIXME(lsyin): unify the interface of forward_batch
+             assert forward_batch is not None
+             assert capture_hidden_mode is None, (
+diff --git a/python/sglang/srt/managers/utils.py b/python/sglang/srt/managers/utils.py
+index 3438ac0788..8794a71523 100644
+--- a/python/sglang/srt/managers/utils.py
++++ b/python/sglang/srt/managers/utils.py
+@@ -79,6 +79,7 @@ class GenerationBatchResult:
+ 
+     # For overlap scheduling
+     copy_done: Optional[Union[torch.cuda.Event, HostCopyDone]] = None
++    outputs_ready: Optional[torch.cuda.Event] = None
+     delay_sample_func: Optional[callable] = None
+     future_indices: Optional[torch.Tensor] = None
+     speculative_num_draft_tokens: Optional[int] = None
+diff --git a/python/sglang/srt/mem_cache/kv_cache_builder.py b/python/sglang/srt/mem_cache/kv_cache_builder.py
+index 3df242ca90..947ba9b5f3 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_builder.py
++++ b/python/sglang/srt/mem_cache/kv_cache_builder.py
+@@ -44,7 +44,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+ from sglang.srt.mem_cache.events import KvEventLoraNames
+ from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
+ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+-from sglang.srt.mem_cache.pool_host.base import _WRITE_BACK_STAGING_PAGE_CHUNK
+ from sglang.srt.mem_cache.pool_host.mha import prepare_mha_write_back_staging
+ from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
+ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+@@ -91,7 +90,7 @@ def prepare_hicache_staging(
+         elif isinstance(pool, MHATokenToKVPool):
+             # Ratio-based host pools can only shrink with post-capture KV sizing.
+             # Sidecars instead inherit their target host pool's capacity.
+-            page_capacity = _WRITE_BACK_STAGING_PAGE_CHUNK
++            page_capacity = None
+             if memory.hicache_size <= 0 and not sidecar:
+                 page_capacity = int(pool.size * memory.hicache_ratio) // page_size + 1
+             staging = prepare_mha_write_back_staging(
+@@ -157,6 +156,13 @@ def maybe_register_hicache_draft(
+     )
+     for spec, entry in zip(specs, entries, strict=True):
+         tree_cache.register_sidecar_pool(spec, entry)
++    controller = getattr(tree_cache, "cache_controller", None)
++    layer_counter = getattr(controller, "layer_done_counter", None)
++    if layer_counter is not None:
++        for draft_pool in draft_plan.device_pools:
++            register_fn = getattr(draft_pool, "register_layer_transfer_counter", None)
++            if register_fn is not None:
++                register_fn(layer_counter)
+ 
+ 
+ # Host slots a backup-only retraction pool gets, as a fraction of the device
+diff --git a/python/sglang/srt/sampling/sampling_batch_info.py b/python/sglang/srt/sampling/sampling_batch_info.py
+index fee776bd2b..4998a3a93f 100644
+--- a/python/sglang/srt/sampling/sampling_batch_info.py
++++ b/python/sglang/srt/sampling/sampling_batch_info.py
+@@ -113,10 +113,17 @@ class SamplingBatchInfo:
+ 
+     # Handle logit bias
+     logit_bias: Optional[torch.Tensor] = None
++    riders: Optional[tuple] = None
+ 
+     # Host-side eligibility for torch_npu.npu_top_k_top_p. Keeping this off the
+     # device avoids a scalar synchronization in the per-token sampling path.
+     npu_top_k_top_p_eligible: bool = False
++    # Per-row host snapshots so filter_batch/merge_batch can recompute scalar flags
++    # (e.g., is_all_greedy, empty logit_bias) without any GPU synchronization.
++    _row_top_ks: Optional[List[int]] = None
++    _row_top_ps: Optional[List[float]] = None
++    _row_min_ps: Optional[List[float]] = None
++    _row_has_logit_bias: Optional[List[bool]] = None
+ 
+     # Host-side upper bound on every row's top_k, or None when some row samples
+     # from the whole vocabulary. Any value >= the true max stays exact, so
+@@ -172,11 +179,12 @@ class SamplingBatchInfo:
+         )
+ 
+         logit_bias = None
+-        if any(r.sampling_params.logit_bias is not None for r in reqs):
++        row_has_logit_bias = [bool(r.sampling_params.logit_bias) for r in reqs]
++        if any(row_has_logit_bias):
+             logit_bias = torch.zeros(len(reqs), vocab_size, device=device)
+             rows, cols, vals = [], [], []
+             for i, r in enumerate(reqs):
+-                if r.sampling_params.logit_bias is not None:
++                if r.sampling_params.logit_bias:
+                     # Dedup on int(key) first ("1" and "01" collide): duplicate
+                     # indices make the index_put below nondeterministic on CUDA.
+                     row_bias = {
+@@ -322,6 +330,10 @@ class SamplingBatchInfo:
+                 sampling_support_logprobs_capture_indices
+             ),
+             sampling_mask_top_ks=sampling_mask_top_ks,
++            _row_top_ks=[int(r.sampling_params.top_k) for r in reqs],
++            _row_top_ps=[float(r.sampling_params.top_p) for r in reqs],
++            _row_min_ps=[float(r.sampling_params.min_p) for r in reqs],
++            _row_has_logit_bias=row_has_logit_bias,
+         )
+         ret.adjusted_from_schedule_batch(batch, vocab_size)
+         return ret
+@@ -489,8 +501,38 @@ class SamplingBatchInfo:
+             ]
+             self.has_watermark_candidates = any(self.watermark_candidates_host)
+ 
++        if self._row_has_logit_bias is not None:
++            self._row_has_logit_bias = [
++                self._row_has_logit_bias[i] for i in keep_indices
++            ]
+         if self.logit_bias is not None:
+-            self.logit_bias = self.logit_bias[keep_indices_device]
++            if (
++                self._row_has_logit_bias is not None
++                and not any(self._row_has_logit_bias)
++            ):
++                self.logit_bias = None
++            else:
++                self.logit_bias = self.logit_bias[keep_indices_device]
++        if self._row_top_ks is not None:
++            self._row_top_ks = [self._row_top_ks[i] for i in keep_indices]
++            self.is_all_greedy = all(k <= 1 for k in self._row_top_ks)
++            self.is_any_greedy = any(k <= 1 for k in self._row_top_ks)
++            self.need_top_k_sampling = any(k != TOP_K_ALL for k in self._row_top_ks)
++            self.npu_top_k_top_p_eligible = all(
++                1 <= k <= 1024 for k in self._row_top_ks
++            )
++            self.max_top_k = (
++                max(self._row_top_ks)
++                if self._row_top_ks
++                and all(1 <= k < TOP_K_ALL for k in self._row_top_ks)
++                else None
++            )
++        if self._row_top_ps is not None:
++            self._row_top_ps = [self._row_top_ps[i] for i in keep_indices]
++            self.need_top_p_sampling = any(p != 1.0 for p in self._row_top_ps)
++        if self._row_min_ps is not None:
++            self._row_min_ps = [self._row_min_ps[i] for i in keep_indices]
++            self.need_min_p_sampling = any(m > 0 for m in self._row_min_ps)
+         if self.return_sampling_masks is not None:
+             self.return_sampling_masks = [
+                 self.return_sampling_masks[i] for i in keep_indices
+@@ -641,6 +683,18 @@ class SamplingBatchInfo:
+             if self.max_top_k is None or other.max_top_k is None
+             else max(self.max_top_k, other.max_top_k)
+         )
++        for host_list in (
++            "_row_top_ks",
++            "_row_top_ps",
++            "_row_min_ps",
++            "_row_has_logit_bias",
++        ):
++            lhs = getattr(self, host_list, None)
++            rhs = getattr(other, host_list, None)
++            if lhs is not None and rhs is not None:
++                lhs.extend(rhs)
++            else:
++                setattr(self, host_list, None)
+ 
+         self.adjusted_merge_batch(other)
+ 
+diff --git a/python/sglang/srt/speculative/dflash_info.py b/python/sglang/srt/speculative/dflash_info.py
+index 5826777d87..25fbe1b709 100644
+--- a/python/sglang/srt/speculative/dflash_info.py
++++ b/python/sglang/srt/speculative/dflash_info.py
+@@ -56,6 +56,8 @@ class DFlashVerifyInput(SpecInput):
+     # part of it this verify writes (`KVLocPlan.write_ids`).
+     kv_loc_plan: Optional[KVLocPlan] = None
+     kv_loc_cols: Optional[Cols] = None
++    copy_entries: bool = False
++    read_rows: Optional[torch.Tensor] = None
+ 
+     def __post_init__(self):
+         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
+@@ -110,6 +112,8 @@ class DFlashVerifyInput(SpecInput):
+             kv_loc_plan=self.kv_loc_plan,
+             write_cols=self.kv_loc_cols,
+         )
++        if self.read_rows is not None and verify_forward_batch.global_num_token_non_padded is not None:
++          verify_forward_batch.global_num_token_non_padded = self.read_rows
+ 
+         can_run_cuda_graph = bool(
+             target_worker.model_runner.decode_cuda_graph_runner
+diff --git a/python/sglang/srt/speculative/dflash_info_v2.py b/python/sglang/srt/speculative/dflash_info_v2.py
+index 0a22093d65..a4ab2a38d4 100644
+--- a/python/sglang/srt/speculative/dflash_info_v2.py
++++ b/python/sglang/srt/speculative/dflash_info_v2.py
+@@ -144,7 +144,8 @@ class DFlashDraftInputV2(SpecInput):
+             raise ValueError(
+                 f"DFLASH invalid speculative_num_draft_tokens={block_size}."
+             )
+-        reserve = 2 * block_size
++        from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
++        reserve = max(2*block_size, get_alloc_reserve_per_decode())
+         page_size = batch.token_to_kv_pool_allocator.page_size
+ 
+         cur_kv_lens, nxt_kv_lens, num_needed_tokens = page_aligned_decode_alloc_lens(
+@@ -158,15 +159,13 @@ class DFlashDraftInputV2(SpecInput):
+         uniform_top_k = True
+         nxt_kv_lens_sum = 0
+         committed_seq_lens_sum = 0
+-        for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
++        committed_lens = [0] * bs
++        for i, (req, nxt) in enumerate(zip(batch.reqs, nxt_kv_lens)):
+             committed_len = int(req.kv.kv_committed_len)
++            committed_lens[i] = committed_len
+             committed_seq_lens_sum += committed_len
+             top_k = int(req.sampling_params.top_k)
+ 
+-            batch_seq_lens_cpu_t[i] = committed_len
+-            cur_kv_lens_cpu_t[i] = cur
+-            nxt_kv_lens_cpu_t[i] = nxt
+-
+             nxt_kv_lens_sum += nxt
+             if top_k > max_top_k:
+                 max_top_k = top_k
+@@ -175,42 +174,51 @@ class DFlashDraftInputV2(SpecInput):
+             elif uniform_top_k and top_k != uniform_top_k_value:
+                 uniform_top_k = False
+ 
++        batch_seq_lens_cpu_t.numpy()[:] = committed_lens
++        cur_kv_lens_cpu_t.numpy()[:] = cur_kv_lens
++        nxt_kv_lens_cpu_t.numpy()[:] = nxt_kv_lens
++
+         self.max_top_k = max(max_top_k, 1)
+         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
+ 
+-        caller_stream = None
+-        if plan_stream is not None:
+-            caller_stream = torch.get_device_module(batch.device).current_stream()
+-
+-        with plan_stream_ctx:
+-            if plan_stream is not None and caller_stream is not None:
+-                # `batch.seq_lens`, `batch.req_pool_indices`, and related tensors may
+-                # have just been rebuilt on the scheduler stream by filter/merge ops.
+-                # The plan stream must wait for those writes before reading them.
+-                plan_stream.wait_stream(caller_stream)
+-
+-            cur_kv_lens = self._prepare_cur_kv_lens_gpu_buf[:bs]
+-            nxt_kv_lens = self._prepare_nxt_kv_lens_gpu_buf[:bs]
+-            cur_kv_lens.copy_(cur_kv_lens_cpu_t, non_blocking=True)
+-            nxt_kv_lens.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
+-
+-            alloc_for_spec_decode(
+-                batch.tree_cache,
+-                batch.req_to_token_pool,
+-                reqs=batch.reqs,
+-                req_pool_indices=batch.req_pool_indices,
+-                cur_kv_lens=cur_kv_lens,
+-                cur_kv_lens_cpu=cur_kv_lens_cpu_t,
+-                nxt_kv_lens=nxt_kv_lens,
+-                nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
+-                num_needed_tokens=num_needed_tokens,
+-                batch=batch,
+-            )
+-        if caller_stream is not None:
+-            # Enqueue the dependency on the caller's stream, not inside the
+-            # plan-stream context, so forward work cannot observe partially
+-            # prepared req_to_token / KV allocation state.
+-            caller_stream.wait_stream(plan_stream)
++        if num_needed_tokens > 0:
++            caller_stream = None
++            if plan_stream is not None:
++                caller_stream = torch.get_device_module(batch.device).current_stream()
++
++            with plan_stream_ctx:
++                if plan_stream is not None and caller_stream is not None:
++                    # `batch.seq_lens`, `batch.req_pool_indices`, and related tensors may
++                    # have just been rebuilt on the scheduler stream by filter/merge ops.
++                    # The plan stream must wait for those writes before reading them.
++                    plan_stream.wait_stream(caller_stream)
++
++                cur_kv_lens_gpu = self._prepare_cur_kv_lens_gpu_buf[:bs]
++                nxt_kv_lens_gpu = self._prepare_nxt_kv_lens_gpu_buf[:bs]
++                cur_kv_lens_gpu.copy_(cur_kv_lens_cpu_t, non_blocking=True)
++                nxt_kv_lens_gpu.copy_(nxt_kv_lens_cpu_t, non_blocking=True)
++
++                alloc_for_spec_decode(
++                    batch.tree_cache,
++                    batch.req_to_token_pool,
++                    reqs=batch.reqs,
++                    req_pool_indices=batch.req_pool_indices,
++                    cur_kv_lens=cur_kv_lens_gpu,
++                    cur_kv_lens_cpu=cur_kv_lens_cpu_t,
++                    nxt_kv_lens=nxt_kv_lens_gpu,
++                    nxt_kv_lens_cpu=nxt_kv_lens_cpu_t,
++                    num_needed_tokens=num_needed_tokens,
++                    batch=batch,
++                )
++            if caller_stream is not None:
++                # Enqueue the dependency on the caller's stream, not inside the
++                # plan-stream context, so forward work cannot observe partially
++                # prepared req_to_token / KV allocation state.
++                caller_stream.wait_stream(plan_stream)
++        else:
++            for req, nxt in zip(batch.reqs, nxt_kv_lens):
++                if nxt > req.kv.kv_allocated_len:
++                    req.kv.kv_allocated_len = nxt
+         for req in batch.reqs:
+             req.decode_batch_idx += 1
+         # Seed committed; overlap's resolve overwrites it with the published value.
+diff --git a/python/sglang/srt/speculative/ngram_worker.py b/python/sglang/srt/speculative/ngram_worker.py
+index bd12d2ca58..b04b508b15 100644
+--- a/python/sglang/srt/speculative/ngram_worker.py
++++ b/python/sglang/srt/speculative/ngram_worker.py
+@@ -240,7 +240,11 @@ class NGRAMWorker(BaseSpecWorker):
+         # spliced in from spec_info. Sync mode and grammar batches process
+         # results before the next draft prep, so output_ids is already
+         # complete and splicing would duplicate the tail.
+-        use_prev_tokens = self.enable_overlap and not batch.grammar_needs_sync()
++        use_prev_tokens = (
++            self.enable_overlap
++            and not batch.grammar_needs_sync()
++            and not getattr(batch, "prev_result_drained", False)
++        )
+ 
+         # Accept-independent prep, hoisted above the blocking .cpu() below.
+         req_ids = [req.rid for req in batch.reqs]
+@@ -398,7 +402,11 @@ class NGRAMWorker(BaseSpecWorker):
+         i, stride = 0, self.draft_token_num
+         # Same splice condition as _prepare_draft_tokens: only overlap mode
+         # has accepted tokens missing from req.output_ids.
+-        use_prev_tokens = self.enable_overlap and not batch.grammar_needs_sync()
++        use_prev_tokens = (
++            self.enable_overlap
++            and not batch.grammar_needs_sync()
++            and not getattr(batch, "prev_result_drained", False)
++        )
+         for req in batch.reqs:
+             # FIXME: Whether to insert 'extend' into the cache or not, after testing,
+             # there is not much difference, so we will not insert it for now.
+diff --git a/python/sglang/srt/utils/common.py b/python/sglang/srt/utils/common.py
+index 480eb09e87..73035d0be5 100644
+--- a/python/sglang/srt/utils/common.py
++++ b/python/sglang/srt/utils/common.py
+@@ -605,6 +605,20 @@ def async_h2d_stack(
+     return torch.stack(tensors, out=out).to(device, non_blocking=pin)
+ 
+ 
++def async_h2d_tensor(
++    tensor: torch.Tensor, device: torch.device | str
++) -> torch.Tensor:
++    """Copy ``tensor`` to ``device``, staging host tensors in pinned memory."""
++    if not tensor.is_cpu:
++        return tensor.to(device)
++    # Pinned memory is off under Confidential Computing and for CPU targets.
++    if not is_pin_memory_available(device):
++        return tensor.to(device, non_blocking=True)
++    if not tensor.is_pinned():
++        tensor = tensor.pin_memory()
++    return tensor.to(device, non_blocking=True)
++
++
+ def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
+     """Enqueue an accelerator-to-pinned-host copy on the current stream."""
+     if tensor.device.type == "cpu":
+@@ -4383,6 +4397,9 @@ def freeze_gc(context: str, gc_threshold: Optional[Sequence[int]] = None):
+     if gc_threshold is not None:
+         gc.set_threshold(*gc_threshold)
+     g0_before, g1_before, g2_before = gc_object_counts()
++    # Collect warmup temporaries before freezing so dead startup objects are
++    # reclaimed rather than pinned permanently in the frozen generation.
++    gc.collect()
+     gc.freeze()
+     g0_after, g1_after, g2_after = gc_object_counts()
+     logger.debug(

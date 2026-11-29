@@ -1,0 +1,42 @@
+{
+  "points": [
+    {
+      "path": "/data/runs/stock_ax_hic216/c32/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": false,
+      "invalid_reasons": [
+        "unsafe_override"
+      ],
+      "requests_ok": 228,
+      "requests_err": 0,
+      "requests_warmup_dropped": 66,
+      "error_rate": 0.0,
+      "duration_s": 339.5,
+      "tok_s_per_gpu": 7851.9,
+      "itl_p90_ms": 14.28,
+      "interactivity_p90": 70.04,
+      "ttft_p90_s": 1.938,
+      "mean_isl": 92789.3,
+      "mean_osl": 736.5,
+      "users": 32
+    },
+    {
+      "path": "/data/runs/stock_ax_hic216/c48/aiperf_artifacts/profile_export.jsonl",
+      "submission_valid": false,
+      "invalid_reasons": [
+        "unsafe_override"
+      ],
+      "requests_ok": 274,
+      "requests_err": 0,
+      "requests_warmup_dropped": 99,
+      "error_rate": 0.0,
+      "duration_s": 330.6,
+      "tok_s_per_gpu": 10241.9,
+      "itl_p90_ms": 30.9,
+      "interactivity_p90": 32.36,
+      "ttft_p90_s": 2.536,
+      "mean_isl": 98247.1,
+      "mean_osl": 628.5,
+      "users": 48
+    }
+  ]
+}
