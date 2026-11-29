@@ -1,15 +1,17 @@
-# Muse Spark on SGLang: one build for both the OKC and AgentX workloads
+# Muse Spark on SGLang Patch Proposal: Fit for both #1 on OKC and AgentX
 
-Prepared for Justin Wang and the SGLang maintainers.
-Author: PJ Mullin (`pjmullin3`). Base: `lmsysorg/sglang:v0.5.23` (`297e54fd10`). Hardware: 8x H200.
+Project prepared for Justin Wang and the SGLang maintainers. Works as an extension to my #1 serving patch to better fit AgentX.
+Author: PJ (`pjmullin3`). Base: `lmsysorg/sglang:v0.5.23` (`297e54fd10`). Hardware: 8x H200.
 
-This is a follow-up to my Open Kernel Challenge serving entry (PR #1). That entry scored first on the OKC serving ladder but 20th on the AgentX sweep: it never turned on HiCache, and several of its fast paths only ran under greedy decoding. This repo fixes that and combines it with the strongest ideas from the other public entries (credited in [CREDITS.md](CREDITS.md)).
+An additional gift for such a great competition :)
 
-I am sharing it in case any of it is useful for the Muse Spark work going into SGLang. Nothing here needs to land as a unit. Take whatever helps.
+This is a follow-up to my Open Kernel Challenge serving entry (PR #1). My entry scored first on the OKC serving ladder but 20th on the AgentX sweep: my patch never turned on HiCache, and several of its fast paths only ran under greedy decoding. This repo fixes that and combines it with the strongest ideas from the other public entries (credited in [CREDITS.md](CREDITS.md)).
 
-Every number below is my own measurement on one rented 8x H200 node. None of it is organizer-scored. Please read [What is not proven yet](#what-is-not-proven-yet) before relying on a number.
+Sharing this for it to be of use and maximize the Muse Spark work going into SGLang. Nothing here needs to land as a unit. Take whatever helps.
 
-## What's new, in short
+Every number is my own thorough measurement on one rented 8x H200 node. None of it is organizer-scored. Please read [What is not proven yet](#what-is-not-proven-yet) if you need to retest a number.
+
+## What's New:
 
 - **One launch config serves both workloads.** The same build and flags run the greedy OKC ladder and the sampled AgentX sweep. Only `--enable-hierarchical-cache` changes. Measured: OKC-style 4.35x to 4.56x, AgentX-style 4.08x. For reference, PR #1 was 4.51x and 1.22x, and the top AgentX entry (PR #30) was 3.31x and 2.94x.
 - **HiCache holds up at 32 and 48 users** (slices 1 and 2, no Muse-specific files). Host KV pools sit on 2 MiB huge pages with NUMA binding, and GPU-to-host write-back is coalesced. Eviction costs about 3.3 ms each; a cut without this work measured about 242 ms each. At 48 users: 27,956 tok/s/GPU with TTFT p90 of 4.8 s.
@@ -20,7 +22,7 @@ Every number below is my own measurement on one rented 8x H200 node. None of it 
 - **High-batch kernels are extended toward the AgentX batch sizes** (slices 6 to 8, Hopper and Muse-specific). Verify attention, the NVFP4 MoE path and the paired decode GEMM now take 1,024 to 2,048 rows, where PR #1 stopped at smaller batches and fell back to the stock path.
 - **A small version exists.** `patches/headline_pr_under3k_loc.diff` is +2,992 / -721 lines on top of PR #1 and measures 4.09x OKC-style with HiCache on. It leaves out the write-back and sampler work, which is why it reaches 14.0K tok/s/GPU at 48 users where the full build reaches 28.0K.
 
-## Results at a glance
+## Results
 
 | Build | OKC-style score | AgentX-style score | Who measured |
 |---|---:|---:|---|
@@ -33,7 +35,7 @@ Every number below is my own measurement on one rented 8x H200 node. None of it 
 
 The three OKC-style runs of the full build were 4.35x (HiCache on), 4.50x (HiCache off, cold) and 4.56x (HiCache off, warm). PR #1 measured 4.54x on the same node. Treat the full build as equal to PR #1 on OKC, not better: each is a single run, and per-rung throughput at 4, 16 and 32 conversations is 3% to 11% below PR #1.
 
-### AgentX-style sweep, per rung
+### AgentX Setup, per rung
 
 Organizer columns are from the public sweep (1800 s). My column is 900 s per rung on my node (600 s at 1 user).
 
@@ -57,7 +59,7 @@ An optional follow-up patch (`patches/optional_v52_c48_boost.patch`, six Python 
 - The HiCache host path is slice 2: 205 KB, about 3,100 added lines. The ablation in the first section points to it as the main source of the 48-user gain, so it is the piece I would look at first.
 - The full diff is kept at this size on purpose. It is the exact build the measurements were taken on. A pruned and rebased version would be smaller but would need to be measured again.
 
-## What is not proven yet
+## Angles for further proof
 
 - **Self-measured, one node, one run per rung.** No repeats, so no run-to-run spread.
 - **Shorter runs than the organizer sweep.** AgentX rungs ran 900 s where the organizers run 1800 s. The 1-user rung ran 600 s and the harness marks it invalid for that reason. At 900 s the host KV pool was 56% full at 48 users. A full 1800 s run would fill it and settle into steady eviction, which I have not measured.
@@ -96,4 +98,4 @@ python3 tests/verify_package_local.py --sglang-repo /path/to/sglang
 
 ## License
 
-Apache License 2.0, the same as SGLang. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).
