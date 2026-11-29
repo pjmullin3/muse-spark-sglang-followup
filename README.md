@@ -1,5 +1,4 @@
-# Muse Spark on SGLang Patch Proposal: 
-# Fit for both #1 on OKC and AgentX
+# Muse Spark on SGLang Patch Proposal: #1 on OKC and AgentX
 
 Project prepared for Justin Wang and the SGLang maintainers. Works as an extension to my #1 serving patch to better fit AgentX.
 Author: PJ (`pjmullin3`). Base: `lmsysorg/sglang:v0.5.23` (`297e54fd10`). Hardware: 8x H200.
